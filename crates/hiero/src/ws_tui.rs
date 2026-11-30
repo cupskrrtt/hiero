@@ -166,6 +166,12 @@ async fn event_loop(
     let mut size = term.size()?;
     // Something visible may have changed since the last draw.
     let mut dirty = true;
+    // Clear the outer terminal before the next draw (fixes stale cells on Windows
+    // consoles after resizes, layout changes, or popup closes).
+    let mut full_repaint = false;
+    let mut last_rects: Vec<(String, Rect)> = Vec::new();
+    let mut last_dialog = false;
+    let mut was_dragging = false;
 
     loop {
         if client.is_none() && !connecting && Instant::now() >= next_connect {
@@ -250,6 +256,10 @@ async fn event_loop(
                         app.on_opened(&pane, attempt, Err("not connected to herdr-core".into()));
                     }
                 },
+                Action::Redraw => {
+                    full_repaint = true;
+                    dirty = true;
+                }
             }
         }
 
@@ -264,11 +274,29 @@ async fn event_loop(
             last_focus = focused;
         }
 
+        // Trigger a full terminal clear when panes move/switch, a border drag
+        // finishes, or a popup closes so stale cells on Windows consoles are wiped.
+        let rects = app.pane_rects();
+        let dragging = app.is_dragging_border();
+        let dialog_open = app.dialog.is_some();
+        if !dragging && (rects != last_rects || was_dragging || (last_dialog && !dialog_open)) {
+            if !last_rects.is_empty() || was_dragging || (last_dialog && !dialog_open) {
+                full_repaint = true;
+            }
+            last_rects = rects;
+        }
+        was_dragging = dragging;
+        last_dialog = dialog_open;
+
         // Draw once the queue is drained, or at least every frame while a pane
         // streams fast. Drawing after every chunk can't keep up when output
         // floods in (slow consoles, ConPTY on Windows): the screen then lags
         // seconds behind and shows old frames mixed with new ones.
         if dirty && ((rx.is_empty() && out_rx.is_empty()) || last_draw.elapsed() >= FRAME) {
+            if full_repaint {
+                term.clear()?;
+                full_repaint = false;
+            }
             term.draw(|f| ws_ui::draw(f, &app))?;
             last_draw = Instant::now();
             dirty = false;
@@ -316,6 +344,7 @@ async fn event_loop(
                 // The next pass lays the panes out for the new size.
                 Some(Ok(TermEvent::Resize(_, _))) => {
                     size = term.size()?;
+                    full_repaint = true;
                     dirty = true;
                 }
                 Some(Ok(_)) => {}

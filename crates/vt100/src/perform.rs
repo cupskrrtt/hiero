@@ -43,6 +43,11 @@ impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
                 b'8' => self.decrc(),
                 b'=' => self.deckpam(),
                 b'>' => self.deckpnm(),
+                b'D' => self.lf(),
+                b'E' => {
+                    self.cr();
+                    self.lf();
+                }
                 b'M' => self.ri(),
                 b'c' => self.ris(),
                 b'g' => self.callbacks.visual_bell(&mut self.screen),
@@ -78,8 +83,8 @@ impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
             None => match c {
                 '@' => self.ich(canonicalize_params_1(params, 1)),
                 'A' => self.cuu(canonicalize_params_1(params, 1)),
-                'B' => self.cud(canonicalize_params_1(params, 1)),
-                'C' => self.cuf(canonicalize_params_1(params, 1)),
+                'B' | 'e' => self.cud(canonicalize_params_1(params, 1)),
+                'C' | 'a' => self.cuf(canonicalize_params_1(params, 1)),
                 'D' => self.cub(canonicalize_params_1(params, 1)),
                 'E' => self.cnl(canonicalize_params_1(params, 1)),
                 'F' => self.cpl(canonicalize_params_1(params, 1)),
@@ -105,6 +110,7 @@ impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
                         params, 1, cols,
                     ));
                 }
+                'u' => self.decrc(),
                 'r' => self.decstbm(canonicalize_params_decstbm(
                     params,
                     self.screen.grid().size(),
@@ -143,6 +149,10 @@ impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
                         c,
                     );
                 }
+            },
+            Some(b'!') => match c {
+                'p' => self.decstr(),
+                _ => unhandled(self),
             },
             Some(b' ') => match c {
                 'q' => {

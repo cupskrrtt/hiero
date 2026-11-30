@@ -2,6 +2,7 @@
 //! and painting a terminal screen.
 
 use ratatui::Frame;
+use ratatui::buffer::CellDiffOption;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
@@ -221,10 +222,19 @@ pub fn draw_vt(f: &mut Frame, parser: &vt100::Parser, inner: Rect, show_cursor: 
     let screen = parser.screen();
     let buf = f.buffer_mut();
     let (rows, cols) = screen.size();
-    for r in 0..rows.get().min(inner.height) {
-        for c in 0..cols.get().min(inner.width) {
+    let draw_rows = rows.get().min(inner.height);
+    let draw_cols = cols.get().min(inner.width);
+    for r in 0..draw_rows {
+        for c in 0..draw_cols {
             let Some(cell) = screen.cell(r, c) else { continue };
+            let pos = (inner.x + c, inner.y + r);
             if cell.is_wide_continuation() {
+                if c > 0
+                    && let Some(out) = buf.cell_mut(pos)
+                {
+                    out.reset();
+                    out.set_diff_option(CellDiffOption::Skip);
+                }
                 continue;
             }
             let mut fg = vt_color(cell.fgcolor());
@@ -254,10 +264,15 @@ pub fn draw_vt(f: &mut Frame, parser: &vt100::Parser, inner: Rect, show_cursor: 
             if cell.underline() {
                 m |= Modifier::UNDERLINED;
             }
-            let pos = (inner.x + c, inner.y + r);
             if let Some(out) = buf.cell_mut(pos) {
                 let text = cell.contents();
-                out.set_symbol(if text.is_empty() { " " } else { text });
+                // A wide character at the last visible column would spill past
+                // the pane's right edge onto its border or the next pane.
+                if cell.is_wide() && c + 1 >= draw_cols {
+                    out.set_symbol(" ");
+                } else {
+                    out.set_symbol(if text.is_empty() { " " } else { text });
+                }
                 out.set_style(style.add_modifier(m));
             }
         }
@@ -326,5 +341,33 @@ mod tests {
         t.handle(key(KeyCode::Backspace));
         t.handle(key(KeyCode::Delete));
         assert_eq!(t.value(), "ello ");
+    }
+
+    #[test]
+    fn draw_vt_marks_wide_continuation_skip_and_clips_right_edge() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut parser = vt100::Parser::new(nz(1), nz(5), 0);
+        // Wide char '漢' at cols 0..1, 'a' at col 2, wide char '字' at cols 3..4.
+        parser.process("漢a字".as_bytes());
+        let mut term = Terminal::new(TestBackend::new(6, 1)).unwrap();
+        // Draw into a 4-col inner rect: '漢' fits at 0..1, 'a' at 2, '字' at col 3
+        // would overflow past inner width 4 so it must be blanked.
+        let inner = Rect::new(0, 0, 4, 1);
+        term.draw(|f| {
+            draw_vt(f, &parser, inner, false);
+            let frame_buf = f.buffer_mut();
+            assert_eq!(
+                frame_buf[(1, 0)].diff_option,
+                CellDiffOption::Skip,
+                "wide continuation cell must be marked skip"
+            );
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        assert_eq!(buf[(0, 0)].symbol(), "漢");
+        assert_eq!(buf[(2, 0)].symbol(), "a");
+        assert_eq!(buf[(3, 0)].symbol(), " ", "wide char at right edge must not spill over");
     }
 }

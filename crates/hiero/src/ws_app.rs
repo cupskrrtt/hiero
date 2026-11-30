@@ -103,6 +103,8 @@ pub enum Action {
     Clipboard(String),
     /// Start a pane's terminal in the background (no attach) and record it.
     Start { pane: String, params: RunParams },
+    /// Clear the outer terminal and repaint every cell from scratch.
+    Redraw,
 }
 
 /// What a pane's terminal needs.
@@ -991,6 +993,23 @@ impl WsApp {
         self.do_copy(step);
     }
 
+    /// True while a pane border is being dragged with the mouse.
+    pub fn is_dragging_border(&self) -> bool {
+        matches!(self.drag, Some(Drag::Border { .. }))
+    }
+
+    /// Clear the outer terminal and re-take every live on-screen pane from the core.
+    fn redraw_all(&mut self) {
+        self.actions.push(Action::Redraw);
+        let now = Instant::now();
+        for slot in self.slots.values_mut() {
+            if slot.shown && slot.live() {
+                slot.resync_at = Some(now);
+            }
+        }
+        self.resync_due(now);
+    }
+
     /// When the next resized pane wants its screen taken again.
     pub fn next_resync(&self) -> Option<Instant> {
         self.slots.values().filter_map(|s| s.resync_at).min()
@@ -1665,6 +1684,7 @@ impl WsApp {
             KeyCode::Char('h') | KeyCode::Left => self.move_focus(Nav::Left),
             KeyCode::Char('j') | KeyCode::Down => self.move_focus(Nav::Down),
             KeyCode::Char('k') | KeyCode::Up => self.move_focus(Nav::Up),
+            KeyCode::Char('l') if k.modifiers.contains(KeyModifiers::CONTROL) => self.redraw_all(),
             KeyCode::Char('l') | KeyCode::Right => self.move_focus(Nav::Right),
             KeyCode::Char('H') => self.resize_focused(Dir::Horizontal, -RESIZE_STEP),
             KeyCode::Char('L') => self.resize_focused(Dir::Horizontal, RESIZE_STEP),
@@ -4750,5 +4770,14 @@ mod tests {
             assert_eq!(mouse(&mut a, kind, 30, 0), None);
         }
         assert!(a.actions.is_empty());
+    }
+
+    #[test]
+    fn prefix_ctrl_l_requests_redraw_and_resyncs_visible_panes() {
+        let mut a = side_by_side();
+        a.actions.clear();
+        prefix_key(&mut a, KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
+        assert!(a.actions.iter().any(|act| matches!(act, Action::Redraw)));
+        assert!(a.actions.iter().any(|act| matches!(act, Action::Open { plan: Plan::Attach { pane, .. }, .. } if pane == "n-w1")));
     }
 }
