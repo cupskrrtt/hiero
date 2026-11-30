@@ -257,6 +257,15 @@ impl Grid {
             && (self.pos.col <= self.right || self.wrap_pending())
     }
 
+    pub fn soft_reset(&mut self) {
+        self.origin_mode = false;
+        self.saved_origin_mode = false;
+        self.saved_pos = Pos::default();
+        self.scroll_top = 0;
+        self.scroll_bottom = self.size.rows() - 1;
+        self.reset_margins();
+    }
+
     pub fn save_cursor(&mut self) {
         self.saved_pos = self.pos;
         self.saved_origin_mode = self.origin_mode;
@@ -695,6 +704,9 @@ impl Grid {
 
     pub fn erase_row_forward(&mut self, attrs: crate::attrs::Attrs) {
         let size = self.size;
+        if self.pos.col >= size.cols() {
+            self.pos.col = size.cols() - 1;
+        }
         let pos = self.pos;
         let row = self.current_row_mut();
         for col in pos.col..size.cols() {
@@ -742,6 +754,9 @@ impl Grid {
 
     pub fn erase_cells(&mut self, count: u16, attrs: crate::attrs::Attrs) {
         let size = self.size;
+        if self.pos.col >= size.cols() {
+            self.pos.col = size.cols() - 1;
+        }
         let pos = self.pos;
         let row = self.current_row_mut();
         for col in pos.col..((pos.col.saturating_add(count)).min(size.cols()))

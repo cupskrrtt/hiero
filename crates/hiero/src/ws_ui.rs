@@ -388,6 +388,7 @@ pub fn help_lines(prefix: &str) -> Vec<Line<'static>> {
         Line::from("  < / >      narrower / wider sidebar"),
         Line::from("  n / N      new workspace in this project / new project"),
         Line::from("  ?          this help        q   quit Hiero (terminals keep running)"),
+        Line::from("  ctrl+l     clear and redraw the screen (resyncs live panes)"),
         Line::from(format!("  {prefix}   send the prefix key itself to the program")),
         Line::from("  esc        cancel"),
         Line::from(""),

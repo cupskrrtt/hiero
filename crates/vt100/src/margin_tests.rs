@@ -355,3 +355,38 @@ fn in_band_resize_mode_follows_decset_2048() {
     p.process(b"\x1b[?2048l");
     assert!(!p.screen().in_band_resize());
 }
+
+#[test]
+fn csi_u_restores_cursor_and_erases_cleanly() {
+    let mut p = term(3, 10);
+    p.process(b"hello\x1b[s world\x1b[u\x1b[K");
+    assert_eq!(rows(&p)[0], "hello");
+    assert_eq!(p.screen().cursor_position(), (0, 5));
+}
+
+#[test]
+fn decstr_resets_modes_and_margins_without_clearing_text() {
+    let mut p = term(3, 10);
+    fill(&mut p, 3, 10);
+    p.process(b"\x1b[?25l\x1b[?69h\x1b[3;6s\x1b[!p\x1b[S");
+    assert!(!p.screen().hide_cursor());
+    assert_eq!(rows(&p), ["BBBBBBBBBB", "CCCCCCCCCC", ""]);
+}
+
+#[test]
+fn erase_row_forward_and_ech_at_pending_wrap_clear_last_col() {
+    let mut p = term(2, 5);
+    p.process(b"abcde\x1b[K");
+    assert_eq!(rows(&p)[0], "abcd");
+    let mut p2 = term(2, 5);
+    p2.process(b"abcde\x1b[1X");
+    assert_eq!(rows(&p2)[0], "abcd");
+}
+
+#[test]
+fn decset_1047_and_1048_switch_alt_screen_and_save_cursor() {
+    let mut p = term(3, 10);
+    p.process(b"main\x1b[?1048h\x1b[?1047h\x1b[2;1Halt\x1b[?1047l\x1b[?1048l");
+    assert_eq!(rows(&p)[0], "main");
+    assert_eq!(p.screen().cursor_position(), (0, 4));
+}

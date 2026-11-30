@@ -1263,6 +1263,17 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
         );
     }
 
+    // CSI ! p (DECSTR - soft terminal reset)
+    pub fn decstr(&mut self) {
+        let screen = &mut self.screen;
+        screen.attrs = crate::attrs::Attrs::default();
+        screen.saved_attrs = crate::attrs::Attrs::default();
+        screen.clear_mode(MODE_HIDE_CURSOR);
+        screen.clear_mode(MODE_APPLICATION_CURSOR);
+        screen.clear_mode(MODE_APPLICATION_KEYPAD);
+        screen.grid_mut().soft_reset();
+    }
+
     // csi codes
 
     // CSI SP
@@ -1433,7 +1444,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                 [6] => screen.grid_mut().set_origin_mode(true),
                 [9] => screen.set_mouse_mode(MouseProtocolMode::Press),
                 [25] => screen.clear_mode(MODE_HIDE_CURSOR),
-                [47] => screen.enter_alternate_grid(),
+                [47 | 1047] => screen.enter_alternate_grid(),
                 [69] => screen.grid_mut().set_declrmm(true),
                 [1000] => {
                     screen.set_mouse_mode(MouseProtocolMode::PressRelease);
@@ -1448,6 +1459,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                 [1006] => {
                     screen.set_mouse_encoding(MouseProtocolEncoding::Sgr);
                 }
+                [1048] => self.decsc(),
                 [1049] => {
                     self.decsc();
                     self.screen.alternate_grid.clear();
@@ -1492,6 +1504,11 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                 [1006] => {
                     screen.clear_mouse_encoding(MouseProtocolEncoding::Sgr);
                 }
+                [1047] => {
+                    screen.alternate_grid.clear();
+                    screen.exit_alternate_grid();
+                }
+                [1048] => self.decrc(),
                 [1049] => {
                     screen.exit_alternate_grid();
                     self.decrc();
