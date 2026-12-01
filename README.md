@@ -389,11 +389,13 @@ crates/
 │   ├── types.rs      Terminal, Status, RunParams, …
 │   └── error.rs      typed errors
 └── hiero/src/
-    ├── main.rs       command line
+    ├── main.rs       entry point and CLI dispatch
+    ├── cli/          subcommands (ws, pane, debug, config)
     ├── ws_tui.rs     event loop: keys, mouse, streams, drawing
-    ├── ws_app.rs     state: sidebar, prefix, dialogs, restore (tested, no I/O)
+    ├── ws_app/       state: sidebar, panes, input, mouse, dialogs (tested, no I/O)
     ├── ws_ui.rs      drawing
-    ├── workspace.rs  projects, workspaces, tabs, splits (doc "hiero-ws")
+    ├── workspace/    projects, workspaces, tabs, splits, layout math (doc "hiero-ws")
+    ├── copy.rs       copy mode: scrollback navigation, search, selection, clipboard
     ├── widgets.rs    text input, popups, painting a terminal screen
     ├── keys.rs       keys and mouse → terminal bytes
     ├── config.rs     config.toml, remembered state
