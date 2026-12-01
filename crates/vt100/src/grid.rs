@@ -191,6 +191,7 @@ impl Grid {
     }
 
     pub fn set_pos(&mut self, mut pos: Pos) {
+        self.wrap_pos = None;
         if self.origin_mode {
             pos.row = pos.row.saturating_add(self.scroll_top);
             pos.col = pos.col.saturating_add(self.left);
@@ -248,6 +249,18 @@ impl Grid {
         self.pos.col == self.right + 1
             && (self.right + 1 == self.size.cols()
                 || self.wrap_pos == Some(self.pos))
+    }
+
+    /// Cancel a pending wrap, leaving the cursor on the last column of the
+    /// margin (or screen) so subsequent cursor/erase/edit operations act on
+    /// the cell the cursor is visually sitting on.
+    fn clear_pending_wrap(&mut self) {
+        if self.wrap_pending() {
+            self.pos.col = self.right;
+        } else if self.pos.col >= self.size.cols() {
+            self.pos.col = self.size.cols() - 1;
+        }
+        self.wrap_pos = None;
     }
 
     /// The cursor is within the left/right margins (a pending wrap counts as
@@ -704,9 +717,7 @@ impl Grid {
 
     pub fn erase_row_forward(&mut self, attrs: crate::attrs::Attrs) {
         let size = self.size;
-        if self.pos.col >= size.cols() {
-            self.pos.col = size.cols() - 1;
-        }
+        self.clear_pending_wrap();
         let pos = self.pos;
         let row = self.current_row_mut();
         for col in pos.col..size.cols() {
@@ -716,6 +727,7 @@ impl Grid {
 
     pub fn erase_row_backward(&mut self, attrs: crate::attrs::Attrs) {
         let size = self.size;
+        self.clear_pending_wrap();
         let pos = self.pos;
         let row = self.current_row_mut();
         for col in 0..=pos.col.min(size.cols() - 1) {
@@ -724,6 +736,7 @@ impl Grid {
     }
 
     pub fn insert_cells(&mut self, count: u16) {
+        self.clear_pending_wrap();
         let pos = self.pos;
         if self.margins_partial() {
             if self.in_margins() {
@@ -739,6 +752,7 @@ impl Grid {
 
     pub fn delete_cells(&mut self, count: u16) {
         let size = self.size;
+        self.clear_pending_wrap();
         let pos = self.pos;
         if self.margins_partial() {
             if self.in_margins() {
@@ -754,9 +768,7 @@ impl Grid {
 
     pub fn erase_cells(&mut self, count: u16, attrs: crate::attrs::Attrs) {
         let size = self.size;
-        if self.pos.col >= size.cols() {
-            self.pos.col = size.cols() - 1;
-        }
+        self.clear_pending_wrap();
         let pos = self.pos;
         let row = self.current_row_mut();
         for col in pos.col..((pos.col.saturating_add(count)).min(size.cols()))
@@ -776,9 +788,12 @@ impl Grid {
             if self.in_margins() {
                 self.scroll_cols_down(self.pos.row, self.scroll_bottom, count);
                 self.pos.col = self.left;
+                self.wrap_pos = None;
             }
             return;
         }
+        self.pos.col = 0;
+        self.wrap_pos = None;
         let between = &mut self.rows
             [usize::from(self.pos.row)..=usize::from(self.scroll_bottom)];
         let num_between = between.len();
@@ -799,9 +814,12 @@ impl Grid {
             if self.in_margins() {
                 self.scroll_cols_up(self.pos.row, self.scroll_bottom, count);
                 self.pos.col = self.left;
+                self.wrap_pos = None;
             }
             return;
         }
+        self.pos.col = 0;
+        self.wrap_pos = None;
         let between = &mut self.rows
             [usize::from(self.pos.row)..=usize::from(self.scroll_bottom)];
         let num_between = between.len();
@@ -963,6 +981,7 @@ impl Grid {
     }
 
     pub fn row_inc_clamp(&mut self, count: u16) {
+        self.clear_pending_wrap();
         let in_scroll_region = self.in_scroll_region();
         self.pos.row = self.pos.row.saturating_add(count);
         self.row_clamp_bottom(in_scroll_region);
@@ -972,6 +991,7 @@ impl Grid {
     where
         F: FnMut(&crate::row::Row),
     {
+        self.clear_pending_wrap();
         let in_scroll_region = self.in_scroll_region();
         // Outside the left/right margins the cursor can't scroll the region.
         let in_margins = self.in_margins();
@@ -986,12 +1006,14 @@ impl Grid {
     }
 
     pub fn row_dec_clamp(&mut self, count: u16) {
+        self.clear_pending_wrap();
         let in_scroll_region = self.in_scroll_region();
         self.pos.row = self.pos.row.saturating_sub(count);
         self.row_clamp_top(in_scroll_region);
     }
 
     pub fn row_dec_scroll(&mut self, count: u16) {
+        self.clear_pending_wrap();
         let in_scroll_region = self.in_scroll_region();
         let in_margins = self.in_margins();
         // need to account for clamping by both row_clamp_top and by
@@ -1005,6 +1027,7 @@ impl Grid {
     }
 
     pub fn row_set(&mut self, i: u16) {
+        self.clear_pending_wrap();
         self.pos.row = i;
         self.row_clamp();
     }
@@ -1025,9 +1048,7 @@ impl Grid {
 
     /// Moving right stops at the right margin when starting inside it.
     pub fn col_inc_clamp(&mut self, count: u16) {
-        if self.wrap_pending() {
-            self.pos.col = self.right;
-        }
+        self.clear_pending_wrap();
         let limit = if self.pos.col <= self.right {
             self.right
         } else {
@@ -1038,6 +1059,7 @@ impl Grid {
 
     /// Moving left stops at the left margin when starting right of it.
     pub fn col_dec(&mut self, count: u16) {
+        self.wrap_pos = None;
         let was = self.pos.col;
         self.pos.col = was.saturating_sub(count);
         if was >= self.left {
@@ -1047,11 +1069,13 @@ impl Grid {
 
     /// Carriage return: to the left margin, unless already left of it.
     pub fn col_cr(&mut self) {
+        self.wrap_pos = None;
         self.pos.col = if self.pos.col >= self.left { self.left } else { 0 };
     }
 
     /// Absolute column (CHA), relative to the left margin in origin mode.
     pub fn col_set_origin(&mut self, i: u16) {
+        self.wrap_pos = None;
         if self.origin_mode {
             self.pos.col = i.saturating_add(self.left).min(self.right);
         } else {
@@ -1060,6 +1084,7 @@ impl Grid {
     }
 
     pub fn col_tab(&mut self) {
+        self.clear_pending_wrap();
         let limit = if self.pos.col <= self.right {
             self.right
         } else {
@@ -1069,9 +1094,35 @@ impl Grid {
         self.pos.col = self.pos.col.saturating_add(8).min(limit);
     }
 
+    pub fn col_tab_back(&mut self) {
+        self.clear_pending_wrap();
+        let limit = if self.pos.col >= self.left { self.left } else { 0 };
+        if self.pos.col <= limit {
+            return;
+        }
+        let rem = self.pos.col % 8;
+        let step = if rem == 0 { 8 } else { rem };
+        self.pos.col = self.pos.col.saturating_sub(step).max(limit);
+    }
+
     pub fn col_set(&mut self, i: u16) {
+        self.wrap_pos = None;
         self.pos.col = i;
         self.col_clamp();
+    }
+
+    /// With DECAWM off, keep a character of `width` inside the right margin
+    /// (or screen edge) by overwriting the last column(s) instead of wrapping.
+    pub fn col_clamp_nowrap(&mut self, width: u16) {
+        let limit = if self.pos.col <= self.right || self.wrap_pending() {
+            self.right
+        } else {
+            self.size.cols() - 1
+        };
+        self.wrap_pos = None;
+        if self.pos.col.saturating_add(width) > limit + 1 {
+            self.pos.col = (limit + 1).saturating_sub(width);
+        }
     }
 
     pub fn col_wrap<F>(&mut self, width: u16, wrap: bool, on_row: F)

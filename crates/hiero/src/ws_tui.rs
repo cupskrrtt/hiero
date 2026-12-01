@@ -7,6 +7,7 @@ use anyhow::Result;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event as TermEvent, EventStream,
 };
+use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use crossterm::execute;
 use futures::StreamExt;
 use hc_client::{AttachParams, AttachStream, Client, ErrorKind, Filter, StreamMsg, WatchMsg, Watcher, endpoint};
@@ -20,6 +21,9 @@ use tokio::time::{Instant, interval};
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 /// The longest the screen goes without a redraw while panes stream output.
 const FRAME: Duration = Duration::from_millis(16);
+/// Upper bound on holding a draw while a pane is inside a synchronized update
+/// (`CSI ? 2026 h` .. `CSI ? 2026 l`), so a stuck program can't freeze the UI.
+const SYNC_TIMEOUT: Duration = Duration::from_millis(120);
 
 enum Msg {
     Connected(Result<(Client, String), String>),
@@ -115,7 +119,7 @@ pub async fn run(config_error: Option<String>) -> Result<()> {
     // mouse; without this a crash leaves the shell printing mouse escapes.
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste);
+        let _ = execute!(std::io::stdout(), EndSynchronizedUpdate, DisableMouseCapture, DisableBracketedPaste);
         previous(info);
     }));
     // Some Windows consoles refuse bracketed paste (pastes then arrive as keys); that's fine.
@@ -126,7 +130,7 @@ pub async fn run(config_error: Option<String>) -> Result<()> {
         execute!(std::io::stdout(), EnableMouseCapture)?;
     }
     let result = event_loop(&mut term, &mut watch, path, config_error).await;
-    let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste);
+    let _ = execute!(std::io::stdout(), EndSynchronizedUpdate, DisableMouseCapture, DisableBracketedPaste);
     ratatui::restore();
     result
 }
@@ -173,6 +177,8 @@ async fn event_loop(
     let mut last_rects: Vec<(String, Rect)> = Vec::new();
     let mut last_dialog = false;
     let mut was_dragging = false;
+    // When a visible pane entered DEC mode 2026 (synchronized output).
+    let mut sync_since: Option<Instant> = None;
 
     loop {
         if client.is_none() && !connecting && Instant::now() >= next_connect {
@@ -289,26 +295,35 @@ async fn event_loop(
         was_dragging = dragging;
         last_dialog = dialog_open;
 
+        // Hold off drawing while a visible pane is mid-frame in DEC mode 2026
+        // (synchronized output), up to SYNC_TIMEOUT, so streaming LLM TUIs
+        // don't paint half-erased frames.
+        if app.any_pane_syncing() {
+            sync_since.get_or_insert_with(Instant::now);
+        } else {
+            sync_since = None;
+        }
+        let sync_hold = sync_since.is_some_and(|since| since.elapsed() < SYNC_TIMEOUT);
+
         // Draw once the queue is drained, or at least every frame while a pane
         // streams fast. Drawing after every chunk can't keep up when output
         // floods in (slow consoles, ConPTY on Windows): the screen then lags
         // seconds behind and shows old frames mixed with new ones.
-        if dirty && ((rx.is_empty() && out_rx.is_empty()) || last_draw.elapsed() >= FRAME) {
-            if full_repaint {
-                term.clear()?;
-                full_repaint = false;
-            }
-            term.draw(|f| ws_ui::draw(f, &app))?;
+        if dirty && !sync_hold && ((rx.is_empty() && out_rx.is_empty()) || last_draw.elapsed() >= FRAME) {
+            paint_frame(term, &app, &mut full_repaint)?;
             last_draw = Instant::now();
             dirty = false;
         }
 
         let resync = app.next_resync().map(Instant::from_std);
+        let sync_deadline = if dirty && sync_hold { sync_since.map(|s| s + SYNC_TIMEOUT) } else { None };
         tokio::select! {
             // A resized pane has held still: take its screen again.
             _ = tokio::time::sleep_until(resync.unwrap_or_else(Instant::now)), if resync.is_some() => {
                 app.resync_due(std::time::Instant::now());
             }
+            // A pane stayed in synchronized output too long: draw anyway.
+            _ = tokio::time::sleep_until(sync_deadline.unwrap_or_else(Instant::now)), if sync_deadline.is_some() => {}
             ev = keys.next() => match ev {
                 Some(Ok(TermEvent::Key(k))) if keys::is_input(k.kind) => {
                     dirty = true;
@@ -435,6 +450,24 @@ async fn event_loop(
     }
     let _ = tokio::time::timeout(Duration::from_millis(350), futures::future::join_all(tasks)).await;
     Ok(())
+}
+
+/// Paint one frame to the outer terminal, wrapping in DEC mode 2026
+/// (synchronized output) so clear + redraw lands atomically on terminals that
+/// support it (Linux terminals and Windows Terminal; legacy Windows consoles
+/// ignore it safely).
+fn paint_frame(term: &mut ratatui::DefaultTerminal, app: &WsApp, full_repaint: &mut bool) -> Result<()> {
+    let _ = crossterm::queue!(term.backend_mut(), BeginSynchronizedUpdate);
+    let res = (|| -> Result<()> {
+        if *full_repaint {
+            term.clear()?;
+            *full_repaint = false;
+        }
+        term.draw(|f| ws_ui::draw(f, app))?;
+        Ok(())
+    })();
+    let _ = execute!(term.backend_mut(), EndSynchronizedUpdate);
+    res
 }
 
 /// Most chunks taken off the stream queue in one pass of the loop.

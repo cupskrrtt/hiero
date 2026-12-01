@@ -332,6 +332,17 @@ impl WsApp {
         matches!(self.drag, Some(Drag::Border { .. }))
     }
 
+    /// True when any live on-screen pane is inside a synchronized update
+    /// (`CSI ? 2026 h` .. `CSI ? 2026 l`).
+    pub fn any_pane_syncing(&self) -> bool {
+        self.slots.values().any(|s| {
+            s.shown
+                && s.view
+                    .as_ref()
+                    .is_some_and(|v| v.ended.is_none() && v.parser.screen().synchronized_output())
+        })
+    }
+
     /// Clear the outer terminal and re-take every live on-screen pane from the core.
     pub(super) fn redraw_all(&mut self) {
         self.actions.push(Action::Redraw);

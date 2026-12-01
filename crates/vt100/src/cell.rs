@@ -83,10 +83,10 @@ impl Cell {
     fn append_char(&mut self, start: usize, c: char) {
         c.encode_utf8(&mut self.contents[start..]);
         self.len += u8::try_from(c.len_utf8()).unwrap();
-        // if we're appending characters, we have to account for emoji
-        // presentation being requested, which can turn a base character that
-        // is otherwise considered to be narrow into a wide character
-        if c == '\u{FE0F}' {
+        // if we're appending characters, we have to account for emoji/text
+        // presentation selectors or keycap enclosing marks, which can change
+        // a cell's display width
+        if matches!(c, '\u{FE0E}' | '\u{FE0F}' | '\u{20E3}') {
             self.set_wide(self.contents().width() > 1);
         }
     }

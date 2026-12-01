@@ -8,6 +8,8 @@ const MODE_HIDE_CURSOR: u8 = 0b0000_0100;
 const MODE_ALTERNATE_SCREEN: u8 = 0b0000_1000;
 const MODE_BRACKETED_PASTE: u8 = 0b0001_0000;
 const MODE_IN_BAND_RESIZE: u8 = 0b0010_0000;
+const MODE_SYNCHRONIZED_OUTPUT: u8 = 0b0100_0000;
+const MODE_NO_AUTOWRAP: u8 = 0b1000_0000;
 
 /// The xterm mouse handling mode currently in use.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
@@ -758,6 +760,14 @@ impl Screen {
         self.mode(MODE_IN_BAND_RESIZE)
     }
 
+    /// Returns whether the program is inside a synchronized update
+    /// (`CSI ? 2026 h` .. `CSI ? 2026 l`), meaning the screen is mid-redraw
+    /// and should not be painted until the update ends.
+    #[must_use]
+    pub fn synchronized_output(&self) -> bool {
+        self.mode(MODE_SYNCHRONIZED_OUTPUT)
+    }
+
     /// Returns the currently active [`MouseProtocolMode`].
     #[must_use]
     pub fn mouse_protocol_mode(&self) -> MouseProtocolMode {
@@ -1037,17 +1047,13 @@ impl Screen {
             next_cell.set(' ', attrs);
         }
 
-        if !cell_was_wide && cell_is_wide {
+        if !cell_was_wide && cell_is_wide && base_pos.col + 1 < size.cols() {
             let next_cell = self
                 .grid_mut()
                 .drawing_cell_mut(crate::grid::Pos {
                     row: base_pos.row,
                     col: base_pos.col + 1,
                 })
-                // base_pos.row is assumed valid, and the cell at base_pos
-                // has become wide, so it must have a cell after it (if it
-                // didn't, we would have wrapped earlier when widening the
-                // cell).
                 .unwrap();
             let next_cell_was_wide = next_cell.is_wide();
             next_cell.clear(crate::attrs::Attrs::default());
@@ -1131,10 +1137,14 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
         let cell_was_wide;
 
         if width > 0 {
-            let wrap = screen.new_character_should_wrap(width);
-            let on_row = Self::on_row(screen, &mut self.callbacks);
-            screen.grid_mut().col_wrap(width, wrap, on_row);
-            // col_wrap always sets self.grid().pos() to a valid cell
+            if screen.mode(MODE_NO_AUTOWRAP) {
+                screen.grid_mut().col_clamp_nowrap(width);
+            } else {
+                let wrap = screen.new_character_should_wrap(width);
+                let on_row = Self::on_row(screen, &mut self.callbacks);
+                screen.grid_mut().col_wrap(width, wrap, on_row);
+            }
+            // col_wrap / col_clamp_nowrap always sets self.grid().pos() to a valid cell
             base_pos = screen.grid().pos();
             cell_was_wide =
                 screen.grid().drawing_cell(base_pos).unwrap().is_wide();
@@ -1183,15 +1193,25 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
             let cell_is_wide =
                 screen.grid().drawing_cell(base_pos).unwrap().is_wide();
             if !cell_was_wide && cell_is_wide {
-                let on_row = Self::on_row(screen, &mut self.callbacks);
-                screen.grid_mut().col_wrap(1, false, on_row);
-                // col_wrap always leaves self.grid().pos() on a valid cell,
-                // so .drawing_cell(new_pos).unwrap() will always be valid.
-                let new_pos = screen.grid().pos();
-                screen.wrap_widened_cell(base_pos, new_pos);
-                if new_pos.col == 0 {
-                    base_pos = new_pos;
+                if screen.mode(MODE_NO_AUTOWRAP) {
+                    // Without autowrap, don't wrap onto the next row; only
+                    // widen if the second column fits on this row.
+                    if base_pos.col + 1 < screen.grid().size().cols() {
+                        screen.grid_mut().col_inc(1);
+                    }
+                } else {
+                    let on_row = Self::on_row(screen, &mut self.callbacks);
+                    screen.grid_mut().col_wrap(1, false, on_row);
+                    // col_wrap always leaves self.grid().pos() on a valid cell,
+                    // so .drawing_cell(new_pos).unwrap() will always be valid.
+                    let new_pos = screen.grid().pos();
+                    screen.wrap_widened_cell(base_pos, new_pos);
+                    if new_pos.col == 0 {
+                        base_pos = new_pos;
+                    }
                 }
+            } else if cell_was_wide && !cell_is_wide {
+                screen.grid_mut().col_dec(1);
             }
         }
 
@@ -1271,6 +1291,8 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
         screen.clear_mode(MODE_HIDE_CURSOR);
         screen.clear_mode(MODE_APPLICATION_CURSOR);
         screen.clear_mode(MODE_APPLICATION_KEYPAD);
+        screen.clear_mode(MODE_NO_AUTOWRAP);
+        screen.clear_mode(MODE_SYNCHRONIZED_OUTPUT);
         screen.grid_mut().soft_reset();
     }
 
@@ -1358,6 +1380,20 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
         });
     }
 
+    // CSI I (CHT - Cursor Horizontal Forward Tabulation)
+    pub fn cht(&mut self, count: u16) {
+        for _ in 0..count {
+            self.screen.grid_mut().col_tab();
+        }
+    }
+
+    // CSI Z (CBT - Cursor Backward Tabulation)
+    pub fn cbt(&mut self, count: u16) {
+        for _ in 0..count {
+            self.screen.grid_mut().col_tab_back();
+        }
+    }
+
     // CSI J
     pub fn ed(&mut self, mode: u16, mut unhandled: impl FnMut(&mut Self)) {
         let attrs = self.screen.attrs;
@@ -1442,6 +1478,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
             match param {
                 [1] => screen.set_mode(MODE_APPLICATION_CURSOR),
                 [6] => screen.grid_mut().set_origin_mode(true),
+                [7] => screen.clear_mode(MODE_NO_AUTOWRAP),
                 [9] => screen.set_mouse_mode(MouseProtocolMode::Press),
                 [25] => screen.clear_mode(MODE_HIDE_CURSOR),
                 [47 | 1047] => screen.enter_alternate_grid(),
@@ -1466,6 +1503,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                     self.screen.enter_alternate_grid();
                 }
                 [2004] => screen.set_mode(MODE_BRACKETED_PASTE),
+                [2026] => screen.set_mode(MODE_SYNCHRONIZED_OUTPUT),
                 [2048] => screen.set_mode(MODE_IN_BAND_RESIZE),
                 _ => unhandled(self),
             }
@@ -1483,6 +1521,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
             match param {
                 [1] => screen.clear_mode(MODE_APPLICATION_CURSOR),
                 [6] => screen.grid_mut().set_origin_mode(false),
+                [7] => screen.set_mode(MODE_NO_AUTOWRAP),
                 [9] => screen.clear_mouse_mode(MouseProtocolMode::Press),
                 [25] => screen.set_mode(MODE_HIDE_CURSOR),
                 [47] => {
@@ -1514,6 +1553,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                     self.decrc();
                 }
                 [2004] => screen.clear_mode(MODE_BRACKETED_PASTE),
+                [2026] => screen.clear_mode(MODE_SYNCHRONIZED_OUTPUT),
                 [2048] => screen.clear_mode(MODE_IN_BAND_RESIZE),
                 _ => unhandled(self),
             }
@@ -1573,6 +1613,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                 [2] => screen.attrs.set_dim(),
                 [3] => screen.attrs.set_italic(true),
                 [4] => screen.attrs.set_underline(true),
+                [4, n] => screen.attrs.set_underline(*n != 0),
                 [7] => screen.attrs.set_inverse(true),
                 [22] => screen.attrs.set_normal_intensity(),
                 [23] => screen.attrs.set_italic(false),
@@ -1581,7 +1622,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                 [n] if (30..=37).contains(n) => {
                     screen.attrs.fgcolor = crate::Color::Idx(to_u8!(*n) - 30);
                 }
-                [38, 2, r, g, b] => {
+                [38, 2, r, g, b] | [38, 2, _, r, g, b] => {
                     screen.attrs.fgcolor =
                         crate::Color::Rgb(to_u8!(*r), to_u8!(*g), to_u8!(*b));
                 }
@@ -1610,7 +1651,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                 [n] if (40..=47).contains(n) => {
                     screen.attrs.bgcolor = crate::Color::Idx(to_u8!(*n) - 40);
                 }
-                [48, 2, r, g, b] => {
+                [48, 2, r, g, b] | [48, 2, _, r, g, b] => {
                     screen.attrs.bgcolor =
                         crate::Color::Rgb(to_u8!(*r), to_u8!(*g), to_u8!(*b));
                 }
@@ -1636,6 +1677,23 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                 [49] => {
                     screen.attrs.bgcolor = crate::Color::Default;
                 }
+                // Underline color: consume its arguments so they aren't
+                // misread as dim (2), reset (0), inverse (7), etc.
+                [58] => match next_param!() {
+                    [2] => {
+                        let _ = next_param_u8!();
+                        let _ = next_param_u8!();
+                        let _ = next_param_u8!();
+                    }
+                    [5] => {
+                        let _ = next_param_u8!();
+                    }
+                    _ => {
+                        unhandled(self);
+                        return;
+                    }
+                },
+                [58, ..] | [59] => {}
                 [n] if (90..=97).contains(n) => {
                     screen.attrs.fgcolor = crate::Color::Idx(to_u8!(*n) - 82);
                 }

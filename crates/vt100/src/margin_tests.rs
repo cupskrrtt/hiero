@@ -390,3 +390,86 @@ fn decset_1047_and_1048_switch_alt_screen_and_save_cursor() {
     assert_eq!(rows(&p)[0], "main");
     assert_eq!(p.screen().cursor_position(), (0, 4));
 }
+
+#[test]
+fn pending_wrap_cleared_by_vertical_move_and_edit() {
+    // Printing to the last col sets pending wrap; CUU must cancel it so the
+    // next char overwrites (0, 4) instead of wrapping onto row 1 col 0.
+    let mut p = term(3, 5);
+    p.process(b"11111\r\n22222\x1b[1AX");
+    assert_eq!(rows(&p), ["1111X", "22222", ""]);
+
+    // LF at pending wrap cancels pending wrap so the next char writes at (1, 4).
+    let mut p2 = term(3, 5);
+    p2.process(b"abcde\nZ");
+    assert_eq!(rows(&p2), ["abcde", "    Z", ""]);
+
+    // ICH / DCH at pending wrap operate on the last column.
+    let mut p3 = term(2, 5);
+    p3.process(b"abcde\x1b[1P");
+    assert_eq!(rows(&p3)[0], "abcd");
+}
+
+#[test]
+fn il_and_dl_reset_cursor_to_col_zero() {
+    let mut p = term(3, 6);
+    p.process(b"aaaaaa\r\nbbbbbb\x1b[2;4H\x1b[LX");
+    assert_eq!(rows(&p), ["aaaaaa", "X", "bbbbbb"]);
+    assert_eq!(p.screen().cursor_position(), (1, 1));
+
+    let mut p2 = term(3, 6);
+    p2.process(b"aaaaaa\r\nbbbbbb\r\ncccccc\x1b[2;4H\x1b[MY");
+    assert_eq!(rows(&p2), ["aaaaaa", "Yccccc", ""]);
+    assert_eq!(p2.screen().cursor_position(), (1, 1));
+}
+
+#[test]
+fn decawm_disables_wrapping_at_right_edge() {
+    let mut p = term(2, 5);
+    p.process(b"\x1b[?7labcdefgh");
+    assert_eq!(rows(&p), ["abcdh", ""]);
+    p.process(b"\x1b[?7hX");
+    assert_eq!(rows(&p), ["abcdh", "X"]);
+}
+
+#[test]
+fn synchronized_output_mode_2026_toggles_and_resets() {
+    let mut p = term(2, 5);
+    assert!(!p.screen().synchronized_output());
+    p.process(b"\x1b[?2026h");
+    assert!(p.screen().synchronized_output());
+    p.process(b"\x1b[?2026l");
+    assert!(!p.screen().synchronized_output());
+    p.process(b"\x1b[?2026h\x1b[!p");
+    assert!(!p.screen().synchronized_output());
+}
+
+#[test]
+fn sgr_underline_color_and_colon_truecolor_do_not_corrupt_attrs() {
+    let mut p = term(2, 10);
+    // Semicolon-separated underline color (58;2;0;7;0) must NOT trigger dim (2),
+    // reset (0), or inverse (7) on subsequent text.
+    p.process(b"\x1b[31;58;2;0;7;0mX");
+    let cell = p.screen().cell(0, 0).unwrap();
+    assert_eq!(cell.fgcolor(), crate::Color::Idx(1));
+    assert!(!cell.dim());
+    assert!(!cell.inverse());
+
+    // 6-subparam colon truecolor (38:2::R:G:B) and styled underline (4:3 / 4:0).
+    p.process(b"\x1b[0;38:2::10:20:30;4:3mY\x1b[4:0mZ");
+    let y = p.screen().cell(0, 1).unwrap();
+    assert_eq!(y.fgcolor(), crate::Color::Rgb(10, 20, 30));
+    assert!(y.underline());
+    let z = p.screen().cell(0, 2).unwrap();
+    assert!(!z.underline());
+}
+
+#[test]
+fn cht_and_cbt_move_by_tab_stops() {
+    let mut p = term(1, 20);
+    // 2 forward tabs: 0 -> 8 -> 16, print 'X' (cursor at 17),
+    // 2 backward tabs: 17 -> 16 -> 8, print 'Y'.
+    p.process(b"\x1b[2IX\x1b[2ZY");
+    assert_eq!(p.screen().cell(0, 16).unwrap().contents(), "X");
+    assert_eq!(p.screen().cell(0, 8).unwrap().contents(), "Y");
+}

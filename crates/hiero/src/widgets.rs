@@ -217,8 +217,51 @@ pub fn draw_multiline(f: &mut Frame, area: Rect, input: &TextInput, focused: boo
     }
 }
 
+/// Style of a `vt100` cell converted for `ratatui`.
+fn cell_style(cell: &vt100::Cell) -> Style {
+    let mut fg = vt_color(cell.fgcolor());
+    let mut bg = vt_color(cell.bgcolor());
+    if cell.inverse() {
+        std::mem::swap(&mut fg, &mut bg);
+        fg = fg.or(Some(Color::Black));
+        bg = bg.or(Some(Color::White));
+    }
+    let mut style = Style::new();
+    if let Some(c) = fg {
+        style = style.fg(c);
+    }
+    if let Some(c) = bg {
+        style = style.bg(c);
+    }
+    let mut m = Modifier::empty();
+    if cell.bold() {
+        m |= Modifier::BOLD;
+    }
+    if cell.dim() {
+        m |= Modifier::DIM;
+    }
+    if cell.italic() {
+        m |= Modifier::ITALIC;
+    }
+    if cell.underline() {
+        m |= Modifier::UNDERLINED;
+    }
+    style.add_modifier(m)
+}
+
+/// A narrow character made two columns wide by an emoji selector (U+FE0F) or
+/// keycap (U+20E3), like `⚠️` or `1️⃣`. vt100 gives it two cells, but terminals
+/// disagree on its width, so it is painted as the narrow character and a blank,
+/// the same on every terminal.
+fn widened_narrow(cell: &vt100::Cell) -> bool {
+    use unicode_width::UnicodeWidthChar as _;
+    cell.is_wide() && cell.contents().chars().next().and_then(|ch| ch.width()) == Some(1)
+}
+
 /// Paint a terminal screen into `inner`, and put the cursor there if asked.
 pub fn draw_vt(f: &mut Frame, parser: &vt100::Parser, inner: Rect, show_cursor: bool) {
+    use unicode_width::UnicodeWidthStr as _;
+
     let screen = parser.screen();
     let buf = f.buffer_mut();
     let (rows, cols) = screen.size();
@@ -229,7 +272,18 @@ pub fn draw_vt(f: &mut Frame, parser: &vt100::Parser, inner: Rect, show_cursor: 
             let Some(cell) = screen.cell(r, c) else { continue };
             let pos = (inner.x + c, inner.y + r);
             if cell.is_wide_continuation() {
+                // After a widened narrow char, paint this cell blank ourselves:
+                // terminals disagree on that glyph's width.
                 if c > 0
+                    && let Some(prev) = screen.cell(r, c - 1)
+                    && widened_narrow(prev)
+                {
+                    if let Some(out) = buf.cell_mut(pos) {
+                        out.reset();
+                        out.set_symbol(" ");
+                        out.set_style(cell_style(prev));
+                    }
+                } else if c > 0
                     && let Some(out) = buf.cell_mut(pos)
                 {
                     out.reset();
@@ -237,43 +291,31 @@ pub fn draw_vt(f: &mut Frame, parser: &vt100::Parser, inner: Rect, show_cursor: 
                 }
                 continue;
             }
-            let mut fg = vt_color(cell.fgcolor());
-            let mut bg = vt_color(cell.bgcolor());
-            if cell.inverse() {
-                std::mem::swap(&mut fg, &mut bg);
-                fg = fg.or(Some(Color::Black));
-                bg = bg.or(Some(Color::White));
-            }
-            let mut style = Style::new();
-            if let Some(c) = fg {
-                style = style.fg(c);
-            }
-            if let Some(c) = bg {
-                style = style.bg(c);
-            }
-            let mut m = Modifier::empty();
-            if cell.bold() {
-                m |= Modifier::BOLD;
-            }
-            if cell.dim() {
-                m |= Modifier::DIM;
-            }
-            if cell.italic() {
-                m |= Modifier::ITALIC;
-            }
-            if cell.underline() {
-                m |= Modifier::UNDERLINED;
-            }
+            let style = cell_style(cell);
             if let Some(out) = buf.cell_mut(pos) {
-                let text = cell.contents();
+                // Strip any dangling trailing ZWJ (vt100 splits ZWJ emoji
+                // across cells, and a trailing ZWJ can make the outer terminal
+                // merge or shift the following cell).
+                let text = cell.contents().trim_end_matches('\u{200D}');
                 // A wide character at the last visible column would spill past
                 // the pane's right edge onto its border or the next pane.
                 if cell.is_wide() && c + 1 >= draw_cols {
                     out.set_symbol(" ");
+                } else if widened_narrow(cell) {
+                    let narrow: String = text.chars().filter(|&ch| ch != '\u{FE0F}').collect();
+                    out.set_symbol(if narrow.is_empty() { " " } else { &narrow });
+                    out.set_diff_option(CellDiffOption::ForcedWidth(NonZeroU16::new(1).unwrap()));
                 } else {
-                    out.set_symbol(if text.is_empty() { " " } else { text });
+                    let sym = if text.is_empty() { " " } else { text };
+                    out.set_symbol(sym);
+                    // Keep ratatui's BufferDiff cell width in lockstep with
+                    // vt100 so BufferDiff never skips the next cell on a width
+                    // disagreement (e.g. halfwidth dakuten or combining marks).
+                    if !cell.is_wide() && (sym.width() != 1 || sym.contains(['\u{FF9E}', '\u{FF9F}'])) {
+                        out.set_diff_option(CellDiffOption::ForcedWidth(NonZeroU16::new(1).unwrap()));
+                    }
                 }
-                out.set_style(style.add_modifier(m));
+                out.set_style(style);
             }
         }
     }
@@ -369,5 +411,65 @@ mod tests {
         assert_eq!(buf[(0, 0)].symbol(), "漢");
         assert_eq!(buf[(2, 0)].symbol(), "a");
         assert_eq!(buf[(3, 0)].symbol(), " ", "wide char at right edge must not spill over");
+    }
+
+    #[test]
+    fn draw_vt_paints_emoji_selector_char_narrow_and_clears_next_cell() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut term = Terminal::new(TestBackend::new(6, 1)).unwrap();
+        let mut parser = vt100::Parser::new(nz(1), nz(6), 0);
+        let area = Rect::new(0, 0, 6, 1);
+        parser.process(b"abcdef");
+        term.draw(|f| draw_vt(f, &parser, area, false)).unwrap();
+        // U+26A0 U+FE0F takes two cells in vt100; the old 'b' under its
+        // second cell must not survive the redraw.
+        parser.process("\r\x1b[2K\u{26A0}\u{FE0F}xyz".as_bytes());
+        term.draw(|f| draw_vt(f, &parser, area, false)).unwrap();
+        let buf = term.backend().buffer();
+        let row: Vec<&str> = (0..6).map(|x| buf[(x, 0)].symbol()).collect();
+        assert_eq!(row, ["\u{26A0}", " ", "x", "y", "z", " "]);
+    }
+
+    #[test]
+    fn draw_vt_strips_trailing_zwj_and_preserves_widened_bg() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut term = Terminal::new(TestBackend::new(8, 1)).unwrap();
+        let mut parser = vt100::Parser::new(nz(1), nz(8), 0);
+        let area = Rect::new(0, 0, 8, 1);
+        // Colored widened narrow char + ZWJ emoji sequence.
+        parser.process("\x1b[44m\u{26A0}\u{FE0F}\x1b[0m\u{1F468}\u{200D}\u{1F4BB}x".as_bytes());
+        term.draw(|f| draw_vt(f, &parser, area, false)).unwrap();
+        let buf = term.backend().buffer();
+        assert_eq!(buf[(0, 0)].symbol(), "\u{26A0}");
+        assert_eq!(buf[(1, 0)].symbol(), " ");
+        assert_eq!(buf[(1, 0)].bg, Color::Indexed(4), "continuation blank keeps bg color");
+        assert_eq!(buf[(2, 0)].symbol(), "\u{1F468}", "trailing ZWJ must be stripped");
+        assert_eq!(buf[(4, 0)].symbol(), "\u{1F4BB}");
+        assert_eq!(buf[(6, 0)].symbol(), "x");
+    }
+
+    #[test]
+    fn draw_vt_paints_keycap_emoji_without_leaving_stale_next_cell() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut term = Terminal::new(TestBackend::new(4, 1)).unwrap();
+        let mut parser = vt100::Parser::new(nz(1), nz(4), 0);
+        let area = Rect::new(0, 0, 4, 1);
+        parser.process(b"abcd");
+        term.draw(|f| draw_vt(f, &parser, area, false)).unwrap();
+        // Keycap emoji `1️⃣` (1 + U+FE0F + U+20E3) widens col 0 in vt100;
+        // col 1 must be cleared instead of retaining stale 'b', and col 2
+        // must receive 'X'.
+        parser.process("\r1\u{FE0F}\u{20E3}XY".as_bytes());
+        term.draw(|f| draw_vt(f, &parser, area, false)).unwrap();
+        let buf = term.backend().buffer();
+        assert_eq!(buf[(1, 0)].symbol(), " ", "col 1 must not retain stale 'b'");
+        assert_eq!(buf[(2, 0)].symbol(), "X");
+        assert_eq!(buf[(3, 0)].symbol(), "Y");
     }
 }
