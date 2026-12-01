@@ -44,6 +44,7 @@ enum PaneCmd {
 struct Handle {
     attempt: u64,
     cmd: mpsc::UnboundedSender<PaneCmd>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 /// Output or the end of a pane's stream, tagged with the attempt it belongs to.
@@ -388,8 +389,8 @@ async fn event_loop(
                         let (cmd, cmds) = mpsc::unbounded_channel();
                         // The focus event of a pane that was attached just now.
                         let _ = cmd.send(PaneCmd::Focus(app.focused_pane().as_deref() == Some(id.as_str())));
-                        tokio::spawn(pane_task(id.clone(), attempt, *stream, cmds, out_tx.clone()));
-                        handles.insert(id, Handle { attempt, cmd });
+                        let task = tokio::spawn(pane_task(id.clone(), attempt, *stream, cmds, out_tx.clone()));
+                        handles.insert(id, Handle { attempt, cmd, task });
                     }
                     // The person moved on meanwhile.
                     Ok(stream) => {
@@ -427,10 +428,12 @@ async fn event_loop(
     state.sidebar_hidden = app.sidebar_hidden;
     config::save_ui_state(&state);
     // Detach every stream cleanly; the programs keep running.
+    let mut tasks = Vec::with_capacity(handles.len());
     for (_, h) in handles.drain() {
         let _ = h.cmd.send(PaneCmd::Close);
+        tasks.push(h.task);
     }
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    let _ = tokio::time::timeout(Duration::from_millis(350), futures::future::join_all(tasks)).await;
     Ok(())
 }
 

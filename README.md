@@ -153,9 +153,9 @@ its history: what scrolled off the top, up to `scrollback` lines. The pane's tit
 | `q`, `ctrl+c` | leave |
 
 Copying sends OSC 52 to your terminal (Alacritty, kitty, WezTerm, foot, iTerm2 and Windows Terminal
-accept it; tmux needs `set -g set-clipboard on`). On Windows and WSL Hiero also hands the text to
-`clip.exe`, so it lands even where a console drops OSC 52. Lines that wrapped in the pane come
-out joined.
+accept it; tmux needs `set -g set-clipboard on`). Hiero also hands the text to a local clipboard
+tool when available (`clip.exe` on Windows/WSL; `wl-copy`, `xclip`, or `xsel` on Linux), so it lands
+even where a terminal drops OSC 52. Lines that wrapped in the pane come out joined.
 
 History lives in two places: Hiero keeps it per pane, and asks herdr-core for it whenever it
 attaches. So a pane has its history back after you quit and reopen Hiero, after a resize, and after
@@ -270,6 +270,13 @@ hiero ws rename shosha frontend web      # a workspace; `rename shosha new-name`
 hiero ws move shosha web up              # or down; `move shosha up` for a project
 hiero ws rm shosha web                   # `rm shosha` removes the project
 
+hiero pane split [--dir right|down] [--size 30] [--name NAME] [--no-focus] [--reuse] [-- CMD...]
+hiero pane close <id>... | --name NAME [--missing-ok]
+hiero pane hide-others [--pane ID]       # hide other panes in the tab (programs keep running)
+hiero pane unhide [--pane ID] [--mine]   # bring hidden panes back
+hiero pane layout [--pane ID] [--restore JSON]
+hiero pane follow <file>                 # cross-platform `tail -F`
+
 hiero config [path | init | show]
 
 hiero debug status                       # connect and show the core
@@ -283,6 +290,27 @@ hiero debug vtcompare t4 [--secs 20] [--dump FILE]   # check Hiero's screen agai
 ```
 
 Projects and workspaces are named exactly; folders must exist.
+
+## Neovim DAP integration
+
+`nvim/lua/hiero/` turns Hiero panes into a debugger UI for [nvim-dap](https://github.com/mfussenegger/nvim-dap):
+program output goes to a pane following a log file (`hiero pane follow`), and debug panels (`repl`,
+`watches`, `variables`, `stack`, `breakpoints`) open in their own Hiero panes beside Neovim. While a
+session runs, other panes in the tab step aside (`hiero pane hide-others`) and come back when the
+session ends.
+
+Add the `nvim/` directory from this repo (or `/usr/share/hiero/nvim` on Arch) to Neovim's
+`runtimepath` and call:
+
+```lua
+require("hiero.dap").setup({
+  dir = "down",       -- "down" or "right"
+  size = 30,          -- output pane share, in percent
+  hide_others = true, -- tuck other panes away during a debug session
+})
+```
+
+Outside Hiero (when `$HIERO_PANE` is unset), it does nothing.
 
 ## Troubleshooting
 
@@ -371,6 +399,7 @@ crates/
     ├── config.rs     config.toml, remembered state
     ├── paths.rs      folders and paths on Unix and Windows
     └── notify.rs     bell and desktop notifications
+nvim/lua/hiero/       nvim-dap integration (output and panel panes)
 packaging/arch/       PKGBUILD
 docs/HISTORY.md       how Hiero got here
 ```

@@ -433,8 +433,9 @@ impl Copy {
     }
 }
 
-/// Put `text` on the clipboard: OSC 52 to the outer terminal, and on Windows
-/// and WSL also `clip.exe` (a console in between may drop OSC 52). Never blocks.
+/// Put `text` on the clipboard: OSC 52 to the outer terminal, plus a local
+/// clipboard tool (`clip.exe` on Windows/WSL, or `wl-copy` / `xclip` / `xsel`
+/// on Linux) for terminals that ignore OSC 52. Never blocks.
 pub fn to_clipboard(text: &str) {
     use std::io::Write;
     let mut out = std::io::stdout();
@@ -444,24 +445,63 @@ pub fn to_clipboard(text: &str) {
         // clip.exe takes UTF-16LE (UTF-8 comes out as mojibake). No byte
         // order mark: it would stay in the clipboard as a U+FEFF.
         let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        std::thread::spawn(move || {
-            let mut cmd = std::process::Command::new("clip.exe");
-            cmd.stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-            }
-            if let Ok(mut child) = cmd.spawn() {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(&bytes);
-                }
-                let _ = child.wait();
-            }
-        });
+        spawn_clipboard("clip.exe", &[], bytes);
+    } else if cfg!(unix)
+        && let Some((prog, args)) = unix_clipboard_cmd(
+            std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()),
+            std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()),
+            on_path,
+        )
+    {
+        spawn_clipboard(prog, args, text.as_bytes().to_vec());
     }
+}
+
+fn spawn_clipboard(prog: &'static str, args: &'static [&'static str], bytes: Vec<u8>) {
+    use std::io::Write;
+    std::thread::spawn(move || {
+        let mut cmd = std::process::Command::new(prog);
+        cmd.args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        if let Ok(mut child) = cmd.spawn() {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(&bytes);
+            }
+            let _ = child.wait();
+        }
+    });
+}
+
+fn unix_clipboard_cmd(
+    wayland: bool,
+    x11: bool,
+    has: impl Fn(&str) -> bool,
+) -> Option<(&'static str, &'static [&'static str])> {
+    if wayland && has("wl-copy") {
+        return Some(("wl-copy", &[]));
+    }
+    if x11 {
+        if has("xclip") {
+            return Some(("xclip", &["-selection", "clipboard"]));
+        }
+        if has("xsel") {
+            return Some(("xsel", &["--clipboard", "--input"]));
+        }
+    }
+    None
+}
+
+fn on_path(cmd: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).any(|d| d.join(cmd).is_file()))
+        .unwrap_or(false)
 }
 
 /// `text` as an OSC 52 sequence that puts it on the clipboard.
@@ -635,5 +675,17 @@ mod tests {
         keys(&mut c, &mut p, "k0w");
         assert_eq!(c.cur.col, 7, "past the word a日本b");
         let _ = &mut p;
+    }
+
+    #[test]
+    fn unix_clipboard_selection() {
+        let all = |_: &str| true;
+        let none = |_: &str| false;
+        assert_eq!(unix_clipboard_cmd(true, true, all), Some(("wl-copy", &[][..])));
+        assert_eq!(unix_clipboard_cmd(true, true, |c| c == "xclip"), Some(("xclip", &["-selection", "clipboard"][..])));
+        assert_eq!(unix_clipboard_cmd(false, true, |c| c == "xsel"), Some(("xsel", &["--clipboard", "--input"][..])));
+        assert_eq!(unix_clipboard_cmd(true, false, |c| c == "xclip"), None);
+        assert_eq!(unix_clipboard_cmd(false, false, all), None);
+        assert_eq!(unix_clipboard_cmd(true, true, none), None);
     }
 }

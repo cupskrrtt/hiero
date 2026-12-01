@@ -191,7 +191,7 @@ pub const DEFAULT_TOML: &str = r#"# Hiero settings. Delete a line to get its def
 prefix = "ctrl+b"        # reaches Hiero's controls; ctrl+<letter> (not c, h, i, j, m) or ctrl+space
 restore = true           # start missing terminals of a workspace when it opens
 mouse = true             # clicks, wheel and border drags; hold Shift to select text instead
-scrollback = 5000        # lines of history per pane (ctrl+b [ to scroll); 0 turns it off
+scrollback = 5000        # lines of history per pane (ctrl+b c to scroll); 0 turns it off
 
 [notify]
 bell = true
