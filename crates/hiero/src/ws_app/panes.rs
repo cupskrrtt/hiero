@@ -35,6 +35,11 @@ impl WsApp {
         workspace::rects(&t.layout, self.panes_area)
     }
 
+    /// Current terminal screen rectangle.
+    pub fn screen_rect(&self) -> Rect {
+        self.screen
+    }
+
     /// The cells the program gets inside a pane's border.
     pub(super) fn inner(r: Rect) -> (u16, u16) {
         (r.width.saturating_sub(2).max(1), r.height.saturating_sub(2).max(1))
@@ -58,9 +63,34 @@ impl WsApp {
         self.sync();
     }
 
-    /// Columns the sidebar takes right now (0 when hidden).
+    /// Columns reserved beside the panes (0 when hidden, 4 in rail mode, `sidebar_w` when pinned).
     pub fn sidebar_cols(&self) -> u16 {
-        if self.sidebar_hidden { 0 } else { self.sidebar_w }
+        if self.sidebar_hidden {
+            0
+        } else if self.sidebar_rail {
+            ws_ui::RAIL_W
+        } else {
+            self.sidebar_w
+        }
+    }
+
+    /// Columns drawn for the sidebar right now: expands to `sidebar_w` as an overlay
+    /// drawer when in rail mode and focused, without resizing the panes behind it.
+    pub fn sidebar_drawer_cols(&self) -> u16 {
+        if self.sidebar_hidden {
+            0
+        } else if self.sidebar_rail && self.focus == Focus::Sidebar {
+            self.sidebar_w
+        } else {
+            self.sidebar_cols()
+        }
+    }
+
+    /// Prefix `m`: toggle between compact 4-col live agent rail and pinned full sidebar.
+    pub(super) fn toggle_rail(&mut self) {
+        self.sidebar_rail = !self.sidebar_rail;
+        self.sidebar_hidden = false;
+        self.relayout();
     }
 
     /// Apply the remembered sidebar state.

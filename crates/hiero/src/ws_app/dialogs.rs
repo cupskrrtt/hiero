@@ -6,14 +6,25 @@ impl WsApp {
     // ---- dialogs ----------------------------------------------------------------
 
     pub(super) fn field(label: &'static str, text: impl Into<String>) -> Field {
-        Field { label, input: TextInput::new(text) }
+        Field { label, placeholder: "", is_dir: false, input: TextInput::new(text) }
+    }
+
+    pub(super) fn field_hint(label: &'static str, placeholder: &'static str, text: impl Into<String>) -> Field {
+        Field { label, placeholder, is_dir: false, input: TextInput::new(text) }
+    }
+
+    pub(super) fn field_dir(label: &'static str, placeholder: &'static str, text: impl Into<String>) -> Field {
+        Field { label, placeholder, is_dir: true, input: TextInput::new(text) }
     }
 
     pub fn add_project_form(&mut self) {
         self.dialog = Some(Dialog::Form(Form {
             kind: FormKind::AddProject,
             title: "new project".into(),
-            fields: vec![Self::field("name", ""), Self::field("folder", self.launch_dir.clone())],
+            fields: vec![
+                Self::field_hint("name", "e.g. myapp", ""),
+                Self::field_dir("folder", "~/code/myapp", self.launch_dir.clone()),
+            ],
             focus: 0,
             error: None,
         }));
@@ -28,10 +39,20 @@ impl WsApp {
         self.dialog = Some(Dialog::Form(Form {
             kind: FormKind::AddWorkspace { project: pid },
             title: format!("new workspace in {name}"),
-            fields: vec![Self::field("name", ""), Self::field("folder", root)],
+            fields: vec![
+                Self::field_hint("name", "e.g. frontend", ""),
+                Self::field_dir("folder", "workspace folder", root),
+            ],
             focus: 0,
             error: None,
         }));
+    }
+
+    pub(super) fn theme_picker(&mut self) {
+        let cur = self.active_theme.as_deref().unwrap_or("default");
+        let index = crate::theme::PRESETS.iter().position(|&p| p == cur).unwrap_or(0);
+        let previous = self.active_theme.clone();
+        self.dialog = Some(Dialog::Theme { index, previous });
     }
 
     pub(super) fn rename_form(&mut self) {
@@ -64,7 +85,12 @@ impl WsApp {
         self.dialog = Some(Dialog::Form(Form {
             kind: FormKind::Env { project: p.id.clone() },
             title: format!("env of {} (every new terminal gets it)", p.name),
-            fields: vec![Field { label: "env", input: TextInput::multiline(workspace::env_text(&p.env)) }],
+            fields: vec![Field {
+                label: "env",
+                placeholder: "KEY=VALUE (one per line)",
+                is_dir: false,
+                input: TextInput::multiline(workspace::env_text(&p.env)),
+            }],
             focus: 0,
             error: None,
         }));
@@ -96,7 +122,7 @@ impl WsApp {
             }
             None => return,
         };
-        let message = format!("Delete {what}?  y: end its terminals and delete · k: keep them running and delete · n: cancel");
+        let message = format!("Delete {what}?\nEnd its terminals, or keep them running.");
         self.dialog = Some(Dialog::Confirm { kind: ConfirmKind::Delete(self.sel.clone()), message });
     }
 
@@ -134,6 +160,12 @@ impl WsApp {
                 KeyCode::Esc => self.dialog = None,
                 // The way to save a form whose Enter adds a line.
                 KeyCode::Char('s') if k.modifiers.contains(KeyModifiers::CONTROL) => self.submit_form(),
+                KeyCode::Char('n') if k.modifiers.contains(KeyModifiers::CONTROL) && f.fields[f.focus].is_dir => {
+                    if let Some(done) = complete_dir(f.fields[f.focus].input.value()) {
+                        f.fields[f.focus].input = TextInput::new(done);
+                        f.error = None;
+                    }
+                }
                 _ if f.fields[f.focus].input.multiline && !matches!(k.code, KeyCode::Tab | KeyCode::BackTab) => {
                     if f.fields[f.focus].input.handle(k) {
                         f.error = None;
@@ -149,6 +181,37 @@ impl WsApp {
                     }
                 }
             },
+            Some(Dialog::Theme { index, previous }) => {
+                let presets = crate::theme::PRESETS;
+                match k.code {
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        *index = (*index + 1) % presets.len();
+                        let name = presets[*index].to_string();
+                        self.active_theme = Some(name.clone());
+                        self.actions.push(Action::SetTheme(Some(name)));
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        *index = (*index + presets.len() - 1) % presets.len();
+                        let name = presets[*index].to_string();
+                        self.active_theme = Some(name.clone());
+                        self.actions.push(Action::SetTheme(Some(name)));
+                    }
+                    KeyCode::Enter => {
+                        let name = presets[*index].to_string();
+                        self.active_theme = Some(name.clone());
+                        self.actions.push(Action::SetTheme(Some(name.clone())));
+                        self.dialog = None;
+                        self.flash_info(&format!("theme: {name} (set [theme] preset = \"{name}\" in config.toml to keep)"));
+                    }
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        let prev = previous.clone();
+                        self.active_theme = prev.clone();
+                        self.actions.push(Action::SetTheme(prev));
+                        self.dialog = None;
+                    }
+                    _ => {}
+                }
+            }
             None => {}
         }
     }
@@ -197,7 +260,7 @@ impl WsApp {
         }
         let list: Vec<String> = panes.iter().map(|(_, what)| format!("  {what}")).collect();
         let message = format!(
-            "Restart {} terminal{} in {} to apply the new env?  y / n\n{}",
+            "Restart {} terminal{} in {} to apply the new env?\n{}",
             panes.len(),
             if panes.len() == 1 { "" } else { "s" },
             p.name,
@@ -350,4 +413,52 @@ fn existing_dir(text: &str) -> Result<String, String> {
         return Err(format!("{text} is not a folder"));
     }
     Ok(abs)
+}
+
+/// Fast non-canonical check for live `✓` / `✗` feedback in folder inputs.
+pub fn is_existing_dir(text: &str) -> bool {
+    let text = text.trim();
+    !text.is_empty() && std::path::Path::new(&expand_home(text)).is_dir()
+}
+
+/// Complete a partial directory path to its longest common matching subdirectory
+/// (or the first matching subdirectory when already at the common prefix).
+pub fn complete_dir(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let expanded = expand_home(if trimmed.is_empty() { "." } else { trimmed });
+    let expanded_str = expanded.to_string_lossy();
+    let path = expanded.as_path();
+    let ends_sep = expanded_str.ends_with('/') || expanded_str.ends_with(std::path::MAIN_SEPARATOR);
+    let (dir, prefix) = if ends_sep && path.is_dir() {
+        (path, "")
+    } else {
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
+        let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        (parent, stem)
+    };
+    let mut matches: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| name.starts_with(prefix) && (!name.starts_with('.') || prefix.starts_with('.')))
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+    matches.sort();
+    let common = matches.iter().skip(1).fold(matches[0].as_str(), |acc, s| {
+        let len = acc.bytes().zip(s.bytes()).take_while(|(a, b)| a == b).count();
+        let mut cut = len;
+        while !acc.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        &acc[..cut]
+    });
+    let chosen = if common.len() > prefix.len() { common } else { matches[0].as_str() };
+    let mut full = dir.join(chosen).to_string_lossy().into_owned();
+    if matches.len() == 1 || chosen == matches[0] {
+        full.push(std::path::MAIN_SEPARATOR);
+    }
+    Some(full)
 }

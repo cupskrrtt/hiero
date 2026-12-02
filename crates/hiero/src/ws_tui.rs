@@ -5,10 +5,11 @@ use crate::workspace::{self, WsDoc, WsOp};
 use crate::ws_app::{Action, Out, Plan, WsApp};
 use crate::{config, keys, notify, ws_ui};
 use anyhow::Result;
+use crossterm::cursor::MoveTo;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event as TermEvent, EventStream,
 };
-use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
+use crossterm::terminal::{BeginSynchronizedUpdate, Clear as TermClear, ClearType, EndSynchronizedUpdate};
 use crossterm::execute;
 use futures::StreamExt;
 use hc_client::{AttachParams, AttachStream, Client, ErrorKind, Filter, StreamMsg, WatchMsg, Watcher, endpoint};
@@ -143,8 +144,10 @@ async fn event_loop(
     config_error: Option<String>,
 ) -> Result<()> {
     let saved = config::load_ui_state();
-    let theme = config::get().theme();
+    let mut theme = config::get().theme();
     let mut app = WsApp::new(config::get().prefix(), saved.workspace);
+    app.active_theme = Some(config::get().theme.preset.clone());
+    app.sidebar_rail = true;
     app.set_sidebar(saved.sidebar_width, saved.sidebar_hidden);
     app.auto_restore = config::get().workspace.restore;
     app.scrollback = config::get().workspace.scrollback;
@@ -168,6 +171,7 @@ async fn event_loop(
     // The pane that last got the focus event.
     let mut last_focus: Option<String> = None;
     let mut slow = interval(Duration::from_secs(1));
+    let mut anim = interval(Duration::from_millis(120));
     let mut last_draw = Instant::now() - FRAME;
     // The screen size, asked of the terminal at start and on a resize event only.
     let mut size = term.size()?;
@@ -177,7 +181,7 @@ async fn event_loop(
     // consoles after resizes, layout changes, or popup closes).
     let mut full_repaint = false;
     let mut last_rects: Vec<(String, Rect)> = Vec::new();
-    let mut last_dialog = false;
+    let mut last_overlay = false;
     let mut was_dragging = false;
     // When a visible pane entered DEC mode 2026 (synchronized output).
     let mut sync_since: Option<Instant> = None;
@@ -269,6 +273,13 @@ async fn event_loop(
                     full_repaint = true;
                     dirty = true;
                 }
+                Action::SetTheme(preset) => {
+                    theme = match preset {
+                        Some(name) => Theme::preset(&name).unwrap_or_else(|_| config::get().theme()),
+                        None => config::get().theme(),
+                    };
+                    dirty = true;
+                }
             }
         }
 
@@ -284,18 +295,20 @@ async fn event_loop(
         }
 
         // Trigger a full terminal clear when panes move/switch, a border drag
-        // finishes, or a popup closes so stale cells on Windows consoles are wiped.
+        // finishes, or a popup/drawer/overlay closes so stale cells on Windows consoles are wiped.
         let rects = app.pane_rects();
         let dragging = app.is_dragging_border();
-        let dialog_open = app.dialog.is_some();
-        if !dragging && (rects != last_rects || was_dragging || (last_dialog && !dialog_open)) {
-            if !last_rects.is_empty() || was_dragging || (last_dialog && !dialog_open) {
+        let overlay_open = app.dialog.is_some()
+            || app.armed
+            || (app.sidebar_rail && !app.sidebar_hidden && app.focus == crate::ws_app::Focus::Sidebar);
+        if !dragging && (rects != last_rects || was_dragging || (last_overlay && !overlay_open)) {
+            if !last_rects.is_empty() || was_dragging || (last_overlay && !overlay_open) {
                 full_repaint = true;
             }
             last_rects = rects;
         }
         was_dragging = dragging;
-        last_dialog = dialog_open;
+        last_overlay = overlay_open;
 
         // Hold off drawing while a visible pane is mid-frame in DEC mode 2026
         // (synchronized output), up to SYNC_TIMEOUT, so streaming LLM TUIs
@@ -326,6 +339,11 @@ async fn event_loop(
             }
             // A pane stayed in synchronized output too long: draw anyway.
             _ = tokio::time::sleep_until(sync_deadline.unwrap_or_else(Instant::now)), if sync_deadline.is_some() => {}
+            // Smooth braille spinner tick while any agent/program is working.
+            _ = anim.tick(), if app.has_working() => {
+                app.anim_frame = app.anim_frame.wrapping_add(1);
+                dirty = true;
+            }
             ev = keys.next() => match ev {
                 Some(Ok(TermEvent::Key(k))) if keys::is_input(k.kind) => {
                     dirty = true;
@@ -462,7 +480,13 @@ fn paint_frame(term: &mut ratatui::DefaultTerminal, app: &WsApp, theme: &Theme, 
     let _ = crossterm::queue!(term.backend_mut(), BeginSynchronizedUpdate);
     let res = (|| -> Result<()> {
         if *full_repaint {
-            term.clear()?;
+            // Clear the terminal and reset ratatui's previous buffer directly instead
+            // of calling `term.clear()`, which queries DSR cursor position on stdin
+            // and races with `crossterm::EventStream`.
+            crossterm::queue!(term.backend_mut(), TermClear(ClearType::All), MoveTo(0, 0))?;
+            term.swap_buffers();
+            term.current_buffer_mut().reset();
+            term.swap_buffers();
             *full_repaint = false;
         }
         term.draw(|f| ws_ui::draw(f, app, theme))?;

@@ -8,7 +8,7 @@ use ratatui::buffer::CellDiffOption;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
-use ratatui::widgets::{Block, Borders, Clear, Padding, Paragraph};
+use ratatui::widgets::Paragraph;
 use std::num::NonZeroU16;
 
 #[derive(Debug, Clone, Default)]
@@ -187,41 +187,55 @@ pub fn dim_backdrop(f: &mut Frame, area: Rect) {
     }
 }
 
-/// A centered box of `w`×`h` cells, cleared, with dimmed backdrop and inner horizontal padding.
-pub fn popup(f: &mut Frame, area: Rect, w: u16, h: u16, title: &str, theme: &Theme) -> Rect {
-    dim_backdrop(f, area);
-    let w = w.min(area.width.saturating_sub(2));
-    let h = h.min(area.height.saturating_sub(2));
-    let r = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
-    f.render_widget(Clear, r);
-    let block = Block::new()
-        .borders(Borders::ALL)
-        .border_type(theme.border_popup)
-        .border_style(Style::new().fg(theme.popup_border))
-        .padding(Padding::horizontal(1))
-        .title(Span::styled(format!(" {title} "), Style::new().fg(theme.popup_border).add_modifier(Modifier::BOLD)));
-    let inner = block.inner(r);
-    f.render_widget(block, r);
-    inner
-}
-
 /// One text field; puts the cursor in it when focused.
-pub fn draw_input(f: &mut Frame, area: Rect, input: &TextInput, focused: bool, theme: &Theme) {
+pub fn draw_input(f: &mut Frame, area: Rect, input: &TextInput, placeholder: &str, focused: bool, theme: &Theme) {
     let style = theme.input_style(focused);
     let text = input.value();
+    if text.is_empty() && !placeholder.is_empty() {
+        let ph_style = if focused { theme.muted_style().bg(theme.input_bg) } else { theme.muted_style() };
+        f.render_widget(Paragraph::new(placeholder).style(ph_style), area);
+        if focused {
+            f.set_cursor_position((area.x, area.y));
+        }
+        return;
+    }
     // Scroll horizontally so the cursor stays visible.
     let before: String = text.chars().take(input.cursor()).collect();
     let before_w = Span::raw(before.as_str()).width() as u16;
+    let total_w = Span::raw(text).width() as u16;
     let skip = before_w.saturating_sub(area.width.saturating_sub(1));
     f.render_widget(Paragraph::new(text).style(style).scroll((0, skip)), area);
+    if area.width >= 3 {
+        let buf = f.buffer_mut();
+        if skip > 0
+            && let Some(cell) = buf.cell_mut((area.x, area.y))
+        {
+            cell.set_symbol("‹");
+            cell.set_style(theme.muted_style().bg(if focused { theme.input_bg } else { Color::Reset }));
+        }
+        if total_w > skip.saturating_add(area.width)
+            && let Some(cell) = buf.cell_mut((area.x + area.width - 1, area.y))
+        {
+            cell.set_symbol("›");
+            cell.set_style(theme.muted_style().bg(if focused { theme.input_bg } else { Color::Reset }));
+        }
+    }
     if focused {
         f.set_cursor_position((area.x + before_w - skip, area.y));
     }
 }
 
 /// A text field of several lines; scrolls to keep the cursor in view.
-pub fn draw_multiline(f: &mut Frame, area: Rect, input: &TextInput, focused: bool, theme: &Theme) {
+pub fn draw_multiline(f: &mut Frame, area: Rect, input: &TextInput, placeholder: &str, focused: bool, theme: &Theme) {
     let style = theme.input_style(focused);
+    if input.value().is_empty() && !placeholder.is_empty() {
+        let ph_style = if focused { theme.muted_style().bg(theme.input_bg) } else { theme.muted_style() };
+        f.render_widget(Paragraph::new(placeholder).style(ph_style), area);
+        if focused {
+            f.set_cursor_position((area.x, area.y));
+        }
+        return;
+    }
     let (line, col) = input.line_col();
     let before: String = input.value().lines().nth(line).unwrap_or("").chars().take(col).collect();
     let before_w = Span::raw(before.as_str()).width() as u16;

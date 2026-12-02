@@ -10,15 +10,22 @@ impl WsApp {
     pub fn hit_test(&self, x: u16, y: u16) -> Hit {
         let a = ws_ui::areas(self.screen, self.disconnected.is_some(), self.sidebar_cols());
         let inside = |r: Rect| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
-        if inside(a.sidebar) {
-            let list = ws_ui::sidebar_inner(a.sidebar);
+        let sb_rect = ws_ui::sidebar_rect(self.screen, self.disconnected.is_some(), self.sidebar_drawer_cols());
+        if sb_rect.width > 0 && inside(sb_rect) {
+            let list = ws_ui::sidebar_inner(sb_rect);
             if !inside(list) {
                 return Hit::Nothing;
             }
-            let rows = self.rows();
-            let cursor = rows.iter().position(|r| r.id() == self.sel).unwrap_or(0);
+            let entries = ws_ui::sidebar_entries(self);
+            let cursor = entries
+                .iter()
+                .position(|e| matches!(e, ws_ui::SidebarEntry::Row(r) if r.id() == self.sel))
+                .unwrap_or(0);
             let i = ws_ui::sidebar_top(cursor, list.height as usize) + (y - list.y) as usize;
-            return rows.get(i).map_or(Hit::Nothing, |r| Hit::Sidebar(r.id().to_string()));
+            return match entries.get(i) {
+                Some(ws_ui::SidebarEntry::Row(r)) => Hit::Sidebar(r.id().to_string()),
+                _ => Hit::Nothing,
+            };
         }
         if inside(a.tabs) {
             if self.active().is_none() {
@@ -217,8 +224,8 @@ impl WsApp {
     /// The wheel: a program with mouse reporting gets it, a full-screen one
     /// without gets arrow keys, the sidebar moves its cursor.
     pub(super) fn wheel(&mut self, act: MouseAct, mods: KeyModifiers, x: u16, y: u16) -> Option<(String, Vec<u8>)> {
-        let sb = ws_ui::areas(self.screen, self.disconnected.is_some(), self.sidebar_cols()).sidebar;
-        let in_sidebar = x >= sb.x && x < sb.x + sb.width && y >= sb.y && y < sb.y + sb.height;
+        let sb = ws_ui::sidebar_rect(self.screen, self.disconnected.is_some(), self.sidebar_drawer_cols());
+        let in_sidebar = sb.width > 0 && x >= sb.x && x < sb.x + sb.width && y >= sb.y && y < sb.y + sb.height;
         match self.hit_test(x, y) {
             _ if in_sidebar => {
                 match act {

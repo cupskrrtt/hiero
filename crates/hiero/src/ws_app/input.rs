@@ -66,12 +66,15 @@ impl WsApp {
                 }
             }
             KeyCode::Char('b') => self.toggle_sidebar(),
+            KeyCode::Char('m') => self.toggle_rail(),
             KeyCode::Char('<') => self.resize_sidebar(false),
             KeyCode::Char('>') => self.resize_sidebar(true),
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('?') => self.dialog = Some(Dialog::Help(0)),
             KeyCode::Char('n') => self.add_workspace_form(),
             KeyCode::Char('N') => self.add_project_form(),
+            KeyCode::Char('a') => self.jump_attention(),
+            KeyCode::Char('C') => self.theme_picker(),
             KeyCode::Char('e') => self.env_form(),
             KeyCode::Char('t') => self.new_tab(None),
             KeyCode::Char('T') => self.command_form(),
@@ -203,7 +206,7 @@ impl WsApp {
         self.dialog = Some(Dialog::Form(Form {
             kind: FormKind::NewTab { workspace },
             title: "new tab: command (empty = shell)".into(),
-            fields: vec![Self::field("command", "")],
+            fields: vec![Self::field_hint("command", "e.g. nvim . or claude --continue", "")],
             focus: 0,
             error: None,
         }));
@@ -218,7 +221,7 @@ impl WsApp {
         self.dialog = Some(Dialog::Form(Form {
             kind: FormKind::NewSplit { pane, dir },
             title: format!("split {side}: command (empty = shell)"),
-            fields: vec![Self::field("command", "")],
+            fields: vec![Self::field_hint("command", "e.g. nvim . or claude --continue", "")],
             focus: 0,
             error: None,
         }));
@@ -262,6 +265,41 @@ impl WsApp {
         let Some((_, t)) = self.active() else { return };
         let id = t.id.clone();
         self.zoom = if self.zoom.as_deref() == Some(id.as_str()) { None } else { Some(id) };
+    }
+
+    /// Jump to the next workspace needing attention (wrapping around), and
+    /// switch to its attention tab if it has one.
+    pub(super) fn jump_attention(&mut self) {
+        let list: Vec<(String, Option<usize>)> = self
+            .doc
+            .projects
+            .iter()
+            .flat_map(|p| &p.workspaces)
+            .filter(|w| workspace::workspace_status(w, &self.set) == WsStatus::Attention)
+            .map(|w| {
+                let tab = w.tabs.iter().position(|t| workspace::tab_status(t, &self.set) == WsStatus::Attention);
+                (w.id.clone(), tab)
+            })
+            .collect();
+        if list.is_empty() {
+            self.flash_info("no workspace needs attention");
+            return;
+        }
+        let next = self
+            .open
+            .as_deref()
+            .and_then(|cur| list.iter().position(|(id, _)| id == cur))
+            .map(|i| (i + 1) % list.len())
+            .unwrap_or(0);
+        let (ws_id, tab_idx) = &list[next];
+        self.sel = ws_id.clone();
+        self.open_workspace(ws_id);
+        self.focus = Focus::Workspace;
+        if let Some(idx) = *tab_idx
+            && self.doc.workspace(ws_id).is_some_and(|(_, w)| w.active_tab != idx)
+        {
+            self.edit(WsOp::SetActiveTab { workspace: ws_id.clone(), index: idx });
+        }
     }
 
     pub(super) fn rename_pane_form(&mut self) {
@@ -309,7 +347,7 @@ impl WsApp {
             return self.flash_error(&e);
         }
         let what = self.doc.pane(&pane).and_then(|(_, _, p)| p.command.clone()).unwrap_or_else(|| "the shell".into());
-        let message = format!("Close this pane? Its program ({what}) will end.  y / n");
+        let message = format!("Close this pane? Its program ({what}) will end.");
         self.dialog = Some(Dialog::Confirm { kind: ConfirmKind::ClosePane(pane), message });
     }
 
@@ -322,7 +360,7 @@ impl WsApp {
         if let Err(e) = self.check(&[WsOp::CloseTab { id: id.clone() }]) {
             return self.flash_error(&e);
         }
-        let message = format!("Close tab \"{name}\" and its {n} pane(s)? Their programs will end.  y / n");
+        let message = format!("Close tab \"{name}\" and its {n} pane(s)? Their programs will end.");
         self.dialog = Some(Dialog::Confirm { kind: ConfirmKind::CloseTab(id), message });
     }
 

@@ -105,6 +105,8 @@ pub enum Action {
     Start { pane: String, params: RunParams },
     /// Clear the outer terminal and repaint every cell from scratch.
     Redraw,
+    /// Switch the active UI theme preset live (`None` restores `config.toml`).
+    SetTheme(Option<String>),
 }
 
 /// What a pane's terminal needs.
@@ -235,6 +237,8 @@ pub enum ConfirmKind {
 
 pub struct Field {
     pub label: &'static str,
+    pub placeholder: &'static str,
+    pub is_dir: bool,
     pub input: TextInput,
 }
 
@@ -251,6 +255,8 @@ pub enum Dialog {
     Help(usize),
     Form(Form),
     Confirm { kind: ConfirmKind, message: String },
+    /// Live theme preset picker.
+    Theme { index: usize, previous: Option<String> },
 }
 
 /// What a key press means for the program in the pane.
@@ -373,9 +379,13 @@ pub struct WsApp {
     screen: Rect,
     /// What the panes were last laid out for (screen, banner shown, sidebar columns).
     laid_out: Option<(Rect, bool, u16)>,
-    /// Sidebar width in columns, and whether it is hidden (prefix `b`).
+    /// Sidebar width in columns, whether it is hidden (prefix `b`), and whether
+    /// it collapses into the 4-col live agent rail while coding (prefix `m`).
     pub sidebar_w: u16,
     pub sidebar_hidden: bool,
+    pub sidebar_rail: bool,
+    /// Animation frame counter for live braille spinners on working agents.
+    pub anim_frame: usize,
     /// The terminal this Hiero runs in (`HC_TERMINAL_ID`), never attached.
     pub self_addr: Option<String>,
     /// A new snapshot came after a lost connection and the panes have not
@@ -401,6 +411,8 @@ pub struct WsApp {
     /// A project's new environment was sent: once the document shows it, offer
     /// to restart the terminals that run with the old one.
     pending_env: Option<(String, BTreeMap<String, String>)>,
+    /// Active live-selected theme preset (if changed during this session).
+    pub active_theme: Option<String>,
 }
 
 impl WsApp {
@@ -429,6 +441,8 @@ impl WsApp {
             laid_out: None,
             sidebar_w: ws_ui::SIDEBAR_W,
             sidebar_hidden: false,
+            sidebar_rail: false,
+            anim_frame: 0,
             self_addr: None,
             reconnected: false,
             client_up: false,
@@ -446,6 +460,7 @@ impl WsApp {
             pending_sel: None,
             pending_open: None,
             pending_env: None,
+            active_theme: None,
         }
     }
 
@@ -531,13 +546,47 @@ impl WsApp {
     }
 
     /// The first workspace that needs you, as (project, workspace) names.
+    #[cfg(test)]
     pub fn attention(&self) -> Option<(String, String)> {
-        self.doc.projects.iter().find_map(|p| {
+        self.attention_summary().map(|(p, w, _)| (p, w))
+    }
+
+    /// First workspace needing attention, plus how many additional workspaces also need it.
+    pub fn attention_summary(&self) -> Option<(String, String, usize)> {
+        let mut iter = self.doc.projects.iter().flat_map(|p| {
             p.workspaces
                 .iter()
-                .find(|w| workspace::workspace_status(w, &self.set) == WsStatus::Attention)
-                .map(|w| (p.name.clone(), w.name.clone()))
-        })
+                .filter(|w| workspace::workspace_status(w, &self.set) == WsStatus::Attention)
+                .map(move |w| (p.name.clone(), w.name.clone()))
+        });
+        let (p, w) = iter.next()?;
+        let extra = iter.count();
+        Some((p, w, extra))
+    }
+
+    /// Counts of `(working, attention, done)` workspaces across all projects.
+    pub fn status_counts(&self) -> (usize, usize, usize) {
+        let (mut working, mut attention, mut done) = (0, 0, 0);
+        for p in &self.doc.projects {
+            for w in &p.workspaces {
+                match workspace::workspace_status(w, &self.set) {
+                    WsStatus::Working => working += 1,
+                    WsStatus::Attention => attention += 1,
+                    WsStatus::Done => done += 1,
+                    _ => {}
+                }
+            }
+        }
+        (working, attention, done)
+    }
+
+    /// True if any workspace currently has a working agent/program (drives spinner animation).
+    pub fn has_working(&self) -> bool {
+        self.doc
+            .projects
+            .iter()
+            .flat_map(|p| &p.workspaces)
+            .any(|w| workspace::workspace_status(w, &self.set) == WsStatus::Working)
     }
 
     fn statuses(&self) -> HashMap<String, WsStatus> {
@@ -724,6 +773,7 @@ pub fn running_panes(doc: &WsDoc, set: &TerminalSet, project: &str, self_addr: O
 }
 
 mod dialogs;
+pub use dialogs::is_existing_dir;
 mod input;
 mod mouse;
 mod panes;

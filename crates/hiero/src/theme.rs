@@ -46,6 +46,12 @@ pub struct ThemeCfg {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor_bg: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub bar_bg: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub border_focused: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub border_unfocused: Option<String>,
@@ -72,6 +78,9 @@ impl Default for ThemeCfg {
             selection_bg: None,
             selection_fg: None,
             cursor_bg: None,
+            bar_bg: None,
+            surface: None,
+            text: None,
             border_focused: None,
             border_unfocused: None,
             border_popup: None,
@@ -99,6 +108,12 @@ pub struct Theme {
     pub selection_fg: Color,
     /// Sidebar cursor row background; `None` uses `Modifier::REVERSED`.
     pub cursor_bg: Option<Color>,
+    /// Subtle elevated background for the top tab bar, sidebar header, and bottom status bar.
+    pub bar_bg: Color,
+    /// Slightly lighter elevated surface for active tabs, active workspace row, and subtle chips.
+    pub surface: Color,
+    /// Primary foreground color on elevated surfaces (`bar_bg` / `surface`).
+    pub text: Color,
     pub border_focused: BorderType,
     pub border_unfocused: BorderType,
     pub border_popup: BorderType,
@@ -130,7 +145,10 @@ impl Theme {
                 input_bg: Color::Rgb(40, 44, 52),
                 selection_bg: Color::Rgb(70, 90, 140),
                 selection_fg: Color::White,
-                cursor_bg: None,
+                cursor_bg: Some(Color::Rgb(42, 47, 58)),
+                bar_bg: Color::Rgb(24, 27, 34),
+                surface: Color::Rgb(40, 45, 56),
+                text: Color::Rgb(220, 224, 232),
                 border_focused: BorderType::Rounded,
                 border_unfocused: BorderType::Rounded,
                 border_popup: BorderType::Rounded,
@@ -151,6 +169,9 @@ impl Theme {
                 selection_bg: Color::Rgb(51, 70, 124),
                 selection_fg: Color::Rgb(192, 202, 245),
                 cursor_bg: Some(Color::Rgb(41, 46, 66)),
+                bar_bg: Color::Rgb(22, 22, 30),
+                surface: Color::Rgb(41, 46, 66),
+                text: Color::Rgb(192, 202, 245),
                 border_focused: BorderType::Rounded,
                 border_unfocused: BorderType::Rounded,
                 border_popup: BorderType::Rounded,
@@ -171,6 +192,9 @@ impl Theme {
                 selection_bg: Color::Rgb(69, 71, 90),
                 selection_fg: Color::Rgb(205, 214, 244),
                 cursor_bg: Some(Color::Rgb(49, 50, 68)),
+                bar_bg: Color::Rgb(24, 24, 37),
+                surface: Color::Rgb(49, 50, 68),
+                text: Color::Rgb(205, 214, 244),
                 border_focused: BorderType::Rounded,
                 border_unfocused: BorderType::Rounded,
                 border_popup: BorderType::Rounded,
@@ -191,6 +215,9 @@ impl Theme {
                 selection_bg: Color::Rgb(80, 73, 69),
                 selection_fg: Color::Rgb(235, 219, 178),
                 cursor_bg: Some(Color::Rgb(60, 56, 54)),
+                bar_bg: Color::Rgb(29, 32, 33),
+                surface: Color::Rgb(60, 56, 54),
+                text: Color::Rgb(235, 219, 178),
                 border_focused: BorderType::Rounded,
                 border_unfocused: BorderType::Rounded,
                 border_popup: BorderType::Rounded,
@@ -211,6 +238,9 @@ impl Theme {
                 selection_bg: Color::Rgb(67, 76, 94),
                 selection_fg: Color::Rgb(236, 239, 244),
                 cursor_bg: Some(Color::Rgb(59, 66, 82)),
+                bar_bg: Color::Rgb(36, 41, 51),
+                surface: Color::Rgb(59, 66, 82),
+                text: Color::Rgb(236, 239, 244),
                 border_focused: BorderType::Rounded,
                 border_unfocused: BorderType::Rounded,
                 border_popup: BorderType::Rounded,
@@ -252,6 +282,26 @@ impl Theme {
         Style::new().bg(self.accent).fg(self.accent_fg).add_modifier(Modifier::BOLD)
     }
 
+    pub fn tab_active(&self) -> Style {
+        Style::new().bg(self.surface).fg(self.text).add_modifier(Modifier::BOLD)
+    }
+
+    pub fn bar_style(&self) -> Style {
+        Style::new().bg(self.bar_bg).fg(self.text)
+    }
+
+    pub fn bar_muted(&self) -> Style {
+        self.muted_style().bg(self.bar_bg)
+    }
+
+    pub fn chip_style(&self) -> Style {
+        Style::new().bg(self.surface).fg(self.text)
+    }
+
+    pub fn mode_normal(&self) -> Style {
+        Style::new().bg(self.surface).fg(self.accent).add_modifier(Modifier::BOLD)
+    }
+
     pub fn badge_warning(&self) -> Style {
         Style::new().bg(self.warning).fg(self.warning_fg).add_modifier(Modifier::BOLD)
     }
@@ -280,10 +330,6 @@ impl Theme {
         Style::new().fg(self.accent).add_modifier(Modifier::BOLD)
     }
 
-    pub fn mode_muted(&self) -> Style {
-        Style::new().fg(self.border).add_modifier(Modifier::BOLD)
-    }
-
     pub fn divider_style(&self, focused: bool) -> Style {
         Style::new().fg(if focused { self.accent } else { self.border })
     }
@@ -308,6 +354,9 @@ impl ThemeCfg {
         apply_color(&mut t.selection_bg, &self.selection_bg, "selection_bg")?;
         apply_color(&mut t.selection_fg, &self.selection_fg, "selection_fg")?;
         apply_opt_color(&mut t.cursor_bg, &self.cursor_bg, "cursor_bg")?;
+        apply_color(&mut t.bar_bg, &self.bar_bg, "bar_bg")?;
+        apply_color(&mut t.surface, &self.surface, "surface")?;
+        apply_color(&mut t.text, &self.text, "text")?;
         apply_border(&mut t.border_focused, &self.border_focused, "border_focused")?;
         apply_border(&mut t.border_unfocused, &self.border_unfocused, "border_unfocused")?;
         apply_border(&mut t.border_popup, &self.border_popup, "border_popup")?;

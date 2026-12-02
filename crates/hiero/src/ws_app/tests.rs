@@ -1943,12 +1943,13 @@ fn side_by_side() -> WsApp {
 #[test]
 fn hit_test_finds_sidebar_rows_tabs_panes_and_borders() {
     let mut a = side_by_side();
-    assert_eq!(a.panes_area, rect(26, 1, 74, 28));
-    // Sidebar: border at row 0, then shosha, frontend, backend, solo, main.
+    assert_eq!(a.panes_area, rect(26, 1, 74, 29));
+    // Sidebar: top border at row 0, then shosha, frontend, backend, separator, solo, main.
     assert_eq!(a.hit_test(5, 1), Hit::Sidebar("p1".into()));
     assert_eq!(a.hit_test(5, 2), Hit::Sidebar("w1".into()));
-    assert_eq!(a.hit_test(5, 5), Hit::Sidebar("w3".into()));
-    assert_eq!(a.hit_test(5, 6), Hit::Nothing, "below the last row");
+    assert_eq!(a.hit_test(5, 4), Hit::Nothing, "separator between projects");
+    assert_eq!(a.hit_test(5, 6), Hit::Sidebar("w3".into()));
+    assert_eq!(a.hit_test(5, 7), Hit::Nothing, "below the last row");
     assert_eq!(a.hit_test(25, 2), Hit::Nothing, "the sidebar's right divider");
     assert_eq!(a.hit_test(5, 0), Hit::Nothing, "the sidebar's header row");
     // Tabs: one blank, then " 1 shell " (name of the tab), then a blank.
@@ -1995,11 +1996,11 @@ fn hit_test_finds_sidebar_rows_tabs_panes_and_borders() {
     assert_eq!(b.at, 50);
     pk(&mut a, 'b');
 
-    // Zoom: only the focused pane, no borders.
+    // Zoom: only the focused pane, with full outer border.
     let f = focused(&a);
     pk(&mut a, 'z');
-    assert_eq!(a.hit_test(63, 10), Hit::Pane { id: f, cell: Some((36, 8)) });
-    assert_eq!(a.hit_test(26, 10), Hit::Pane { id: focused(&a), cell: None });
+    assert_eq!(a.hit_test(63, 10), Hit::Pane { id: f.clone(), cell: Some((36, 8)) });
+    assert_eq!(a.hit_test(26, 10), Hit::Pane { id: f, cell: None });
 }
 
 #[test]
@@ -2041,7 +2042,8 @@ fn clicking_the_sidebar_opens_or_folds_and_moves_the_selection() {
     apply(&mut doc, &ops[0]).unwrap();
     a.on_doc(doc);
     assert_eq!(ids(&a), ["p1", "p2", "w3"]);
-    click(&mut a, 5, 3);
+    // Row 1 = p1, row 2 = separator, row 3 = p2, row 4 = w3.
+    click(&mut a, 5, 4);
     assert_eq!((a.open.as_deref(), a.sel.as_str()), (Some("w3"), "w3"));
     // The wheel moves the cursor.
     mouse(&mut a, K::ScrollDown, 5, 4);
@@ -2384,7 +2386,7 @@ fn a_nested_border_resizes_only_its_own_split() {
     let mut a = three_panes();
     let rects = a.pane_rects();
     let (b, c) = (rects[1].1, rects[2].1);
-    assert_eq!(b.height + c.height, 28);
+    assert_eq!(b.height + c.height, 29);
     let y = c.y;
     mouse(&mut a, K::Down(MouseButton::Left), 80, y);
     mouse(&mut a, K::Drag(MouseButton::Left), 80, 8);
@@ -2392,10 +2394,10 @@ fn a_nested_border_resizes_only_its_own_split() {
     let ops = only_update_after(&mut a);
     let WsOp::SetSizes { path, sizes, .. } = &ops[0] else { panic!("{ops:?}") };
     assert_eq!(path, &vec![1]);
-    assert_eq!(sizes, &vec![7, 21]);
+    assert_eq!(sizes, &vec![7, 22]);
     let after = a.pane_rects();
     assert_eq!(after[0].1, rects[0].1, "the left pane is untouched");
-    assert_eq!((after[1].1.height, after[2].1.height), (7, 21));
+    assert_eq!((after[1].1.height, after[2].1.height), (7, 22));
     assert_eq!(after[1].1.width, b.width);
 }
 
