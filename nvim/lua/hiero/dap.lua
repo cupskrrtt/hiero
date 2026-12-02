@@ -26,6 +26,7 @@ M.config = {
   -- right of nvim, in the order given.
   panels = { "repl", "watches", "variables", "stack", "breakpoints" },
   column_size = 30, -- the column's width, in percent
+  sync_theme = true, -- mirror main nvim's active colorscheme highlights into DAP panels
 }
 
 local state = { file = nil, path = nil, pane = nil }
@@ -125,6 +126,53 @@ local function err_text(err)
   return fmt or err.message or vim.inspect(err)
 end
 
+local THEME_GROUPS = {
+  "Normal",
+  "NormalNC",
+  "EndOfBuffer",
+  "CursorLine",
+  "Visual",
+  "Comment",
+  "Special",
+  "Identifier",
+  "Type",
+  "String",
+  "Number",
+  "Constant",
+  "Title",
+  "Directory",
+  "ErrorMsg",
+  "WarningMsg",
+  "DiagnosticError",
+  "DiagnosticWarn",
+  "DiagnosticInfo",
+  "DiagnosticOk",
+  "NonText",
+}
+
+local function capture_theme()
+  local hls = {}
+  for _, name in ipairs(THEME_GROUPS) do
+    local ok, hl = pcall(vim.api.nvim_get_hl, 0, { name = name, link = false })
+    if ok and type(hl) == "table" and next(hl) ~= nil then
+      hls[name] = hl
+    end
+  end
+  return { bg = vim.o.background, hls = hls }
+end
+
+local function send_theme(addr)
+  if not M.config.sync_theme then
+    return
+  end
+  local theme = capture_theme()
+  if addr then
+    notify(addr, "on_theme", theme)
+  else
+    broadcast("on_theme", theme)
+  end
+end
+
 local send_frame, send_watches, send_bps -- below
 
 --- From a panel: it listens at `addr`. Connect back so we can tell it things.
@@ -134,6 +182,7 @@ function M._subscribe(kind, addr)
     return
   end
   subs[addr] = { chan = chan, kind = kind }
+  send_theme(addr)
   local s = require("dap").session()
   notify(addr, "on_hello", s and (s.config.name or "debug") or vim.NIL)
   if kind == "watches" then
@@ -642,8 +691,17 @@ function M.setup(opts)
     return
   end
   recover()
+  local aug = vim.api.nvim_create_augroup("hiero_dap", { clear = true })
+  vim.api.nvim_create_autocmd("ColorScheme", {
+    group = aug,
+    callback = function()
+      if next(subs) then
+        send_theme()
+      end
+    end,
+  })
   vim.api.nvim_create_autocmd("VimLeavePre", {
-    group = vim.api.nvim_create_augroup("hiero_dap", { clear = true }),
+    group = aug,
     callback = function()
       if state.open then
         close_all(true)

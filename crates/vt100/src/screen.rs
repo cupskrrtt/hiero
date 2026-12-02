@@ -2,14 +2,15 @@ use crate::term::BufWrite as _;
 use alloc::{string::String, string::ToString as _};
 use unicode_width::UnicodeWidthChar as _;
 
-const MODE_APPLICATION_KEYPAD: u8 = 0b0000_0001;
-const MODE_APPLICATION_CURSOR: u8 = 0b0000_0010;
-const MODE_HIDE_CURSOR: u8 = 0b0000_0100;
-const MODE_ALTERNATE_SCREEN: u8 = 0b0000_1000;
-const MODE_BRACKETED_PASTE: u8 = 0b0001_0000;
-const MODE_IN_BAND_RESIZE: u8 = 0b0010_0000;
-const MODE_SYNCHRONIZED_OUTPUT: u8 = 0b0100_0000;
-const MODE_NO_AUTOWRAP: u8 = 0b1000_0000;
+const MODE_APPLICATION_KEYPAD: u16 = 0b0000_0001;
+const MODE_APPLICATION_CURSOR: u16 = 0b0000_0010;
+const MODE_HIDE_CURSOR: u16 = 0b0000_0100;
+const MODE_ALTERNATE_SCREEN: u16 = 0b0000_1000;
+const MODE_BRACKETED_PASTE: u16 = 0b0001_0000;
+const MODE_IN_BAND_RESIZE: u16 = 0b0010_0000;
+const MODE_SYNCHRONIZED_OUTPUT: u16 = 0b0100_0000;
+const MODE_NO_AUTOWRAP: u16 = 0b1000_0000;
+const MODE_WIN32_INPUT: u16 = 0b0001_0000_0000;
 
 /// The xterm mouse handling mode currently in use.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
@@ -89,7 +90,7 @@ pub struct Screen {
     attrs: crate::attrs::Attrs,
     saved_attrs: crate::attrs::Attrs,
 
-    modes: u8,
+    modes: u16,
     mouse_protocol_mode: MouseProtocolMode,
     mouse_protocol_encoding: MouseProtocolEncoding,
     cursor_style: CursorStyle,
@@ -768,6 +769,14 @@ impl Screen {
         self.mode(MODE_SYNCHRONIZED_OUTPUT)
     }
 
+    /// Returns whether the program asked for win32-input-mode (`CSI ? 9001 h`),
+    /// used by Windows programs (like Neovim on `ConPTY`) to receive exact virtual
+    /// key codes and modifier states.
+    #[must_use]
+    pub fn win32_input_mode(&self) -> bool {
+        self.mode(MODE_WIN32_INPUT)
+    }
+
     /// Returns the currently active [`MouseProtocolMode`].
     #[must_use]
     pub fn mouse_protocol_mode(&self) -> MouseProtocolMode {
@@ -869,15 +878,15 @@ impl Screen {
         self.attrs = self.saved_attrs;
     }
 
-    fn set_mode(&mut self, mode: u8) {
+    fn set_mode(&mut self, mode: u16) {
         self.modes |= mode;
     }
 
-    fn clear_mode(&mut self, mode: u8) {
+    fn clear_mode(&mut self, mode: u16) {
         self.modes &= !mode;
     }
 
-    fn mode(&self, mode: u8) -> bool {
+    fn mode(&self, mode: u16) -> bool {
         self.modes & mode != 0
     }
 
@@ -1505,6 +1514,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                 [2004] => screen.set_mode(MODE_BRACKETED_PASTE),
                 [2026] => screen.set_mode(MODE_SYNCHRONIZED_OUTPUT),
                 [2048] => screen.set_mode(MODE_IN_BAND_RESIZE),
+                [9001] => screen.set_mode(MODE_WIN32_INPUT),
                 _ => unhandled(self),
             }
         }
@@ -1555,6 +1565,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                 [2004] => screen.clear_mode(MODE_BRACKETED_PASTE),
                 [2026] => screen.clear_mode(MODE_SYNCHRONIZED_OUTPUT),
                 [2048] => screen.clear_mode(MODE_IN_BAND_RESIZE),
+                [9001] => screen.clear_mode(MODE_WIN32_INPUT),
                 _ => unhandled(self),
             }
         }

@@ -107,6 +107,7 @@ fn with_alt(alt: bool, b: &[u8]) -> Vec<u8> {
 
 fn ctrl_byte(c: char) -> Option<u8> {
     match c {
+        '\x00'..='\x1f' => Some(c as u8),
         'a'..='z' => Some(c as u8 - b'a' + 1),
         'A'..='Z' => Some(c as u8 - b'A' + 1),
         ' ' | '@' | '2' => Some(0),
@@ -118,6 +119,79 @@ fn ctrl_byte(c: char) -> Option<u8> {
         '?' | '8' => Some(0x7f),
         _ => None,
     }
+}
+
+/// Encode a key event using Microsoft Terminal's `win32-input-mode`
+/// (`CSI Vk ; Sc ; Uc ; Kd ; Cs ; Rc _`) for Windows programs that enabled
+/// `CSI ? 9001 h` (such as Neovim on ConPTY), so `<C-j>`, `<C-k>`, `<C-i>`,
+/// `<C-m>`, etc. are never conflated with Enter/Tab or dropped.
+pub fn encode_win32(key: KeyEvent) -> Option<Vec<u8>> {
+    let m = key.modifiers;
+    let ctrl = m.contains(KeyModifiers::CONTROL);
+    let alt = m.contains(KeyModifiers::ALT);
+    let shift = m.contains(KeyModifiers::SHIFT);
+
+    // Windows dwControlKeyState flags:
+    // LEFT_ALT_PRESSED = 0x0002, LEFT_CTRL_PRESSED = 0x0008, SHIFT_PRESSED = 0x0010.
+    let mut cs: u16 = 0;
+    if alt {
+        cs |= 0x0002;
+    }
+    if ctrl {
+        cs |= 0x0008;
+    }
+    if shift {
+        cs |= 0x0010;
+    }
+
+    let (vk, uc): (u16, u32) = match key.code {
+        KeyCode::Char(c) => {
+            if ctrl {
+                let uc = ctrl_byte(c).map(u32::from).unwrap_or(c as u32);
+                let vk = match c {
+                    '\x01'..='\x1a' => u16::from(b'A' + (c as u8 - 1)),
+                    'a'..='z' => u16::from(c.to_ascii_uppercase() as u8),
+                    'A'..='Z' => u16::from(c as u8),
+                    '0'..='9' => u16::from(c as u8),
+                    ' ' => 0x20,
+                    _ => 0,
+                };
+                (vk, uc)
+            } else {
+                let vk = match c {
+                    'a'..='z' => u16::from(c.to_ascii_uppercase() as u8),
+                    'A'..='Z' => u16::from(c as u8),
+                    '0'..='9' => u16::from(c as u8),
+                    ' ' => 0x20,
+                    _ => 0,
+                };
+                (vk, c as u32)
+            }
+        }
+        KeyCode::Backspace => (0x08, if ctrl { 0x7f } else { 0x08 }),
+        KeyCode::Tab => (0x09, 0x09),
+        KeyCode::BackTab => {
+            cs |= 0x0010;
+            (0x09, 0x09)
+        }
+        KeyCode::Enter => (0x0D, 0x0D),
+        KeyCode::Esc => (0x1B, 0x1B),
+        KeyCode::PageUp => (0x21, 0),
+        KeyCode::PageDown => (0x22, 0),
+        KeyCode::End => (0x23, 0),
+        KeyCode::Home => (0x24, 0),
+        KeyCode::Left => (0x25, 0),
+        KeyCode::Up => (0x26, 0),
+        KeyCode::Right => (0x27, 0),
+        KeyCode::Down => (0x28, 0),
+        KeyCode::Insert => (0x2D, 0),
+        KeyCode::Delete => (0x2E, 0),
+        KeyCode::F(n @ 1..=12) => (0x6F + u16::from(n), 0),
+        _ => return None,
+    };
+    // Emit KeyDown (Kd=1) followed by KeyUp (Kd=0) — ConPTY/libtermkey expects
+    // standard key press records (Kd=1; Kd=0 is ignored by apps that don't need it).
+    Some(format!("\x1b[{vk};0;{uc};1;{cs};1_").into_bytes())
 }
 
 /// What the pointer did, for [`encode_mouse`].
@@ -214,6 +288,18 @@ mod tests {
         assert_eq!(encode(k(KeyCode::Right, KeyModifiers::CONTROL), false).unwrap(), b"\x1b[1;5C");
         assert_eq!(encode(k(KeyCode::Delete, none), false).unwrap(), b"\x1b[3~");
         assert_eq!(encode(k(KeyCode::F(5), none), false).unwrap(), b"\x1b[15~");
+        // Windows consoles may report Ctrl+J / Ctrl+K as raw control chars with CONTROL.
+        assert_eq!(encode(k(KeyCode::Char('\n'), KeyModifiers::CONTROL), false).unwrap(), b"\x0a");
+        assert_eq!(encode(k(KeyCode::Char('\x0b'), KeyModifiers::CONTROL), false).unwrap(), b"\x0b");
+    }
+
+    #[test]
+    fn encodes_win32_input_mode_ctrl_j_and_k() {
+        assert_eq!(encode_win32(k(KeyCode::Char('j'), KeyModifiers::CONTROL)).unwrap(), b"\x1b[74;0;10;1;8;1_");
+        assert_eq!(encode_win32(k(KeyCode::Char('k'), KeyModifiers::CONTROL)).unwrap(), b"\x1b[75;0;11;1;8;1_");
+        assert_eq!(encode_win32(k(KeyCode::Char('\n'), KeyModifiers::CONTROL)).unwrap(), b"\x1b[74;0;10;1;8;1_");
+        assert_eq!(encode_win32(k(KeyCode::Char('\x0b'), KeyModifiers::CONTROL)).unwrap(), b"\x1b[75;0;11;1;8;1_");
+        assert_eq!(encode_win32(k(KeyCode::Enter, KeyModifiers::NONE)).unwrap(), b"\x1b[13;0;13;1;0;1_");
     }
 
     fn mouse(act: MouseAct, m: KeyModifiers, x: u16, y: u16, enc: MouseProtocolEncoding) -> Option<Vec<u8>> {

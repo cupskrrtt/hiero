@@ -653,6 +653,22 @@ local function dispatch(name)
   end
 end
 
+function M.on_theme(theme)
+  if type(theme) ~= "table" then
+    return
+  end
+  if theme.bg == "dark" or theme.bg == "light" then
+    vim.o.background = theme.bg
+  end
+  if type(theme.hls) == "table" then
+    for name, spec in pairs(theme.hls) do
+      if type(spec) == "table" then
+        pcall(vim.api.nvim_set_hl, 0, name, spec)
+      end
+    end
+  end
+end
+
 function M.on_hello(session)
   if S.kind == "repl" then
     append(present(session) and ("connected · " .. session) or "connected · no debug session", "Comment")
@@ -680,9 +696,12 @@ function M.start(kind, server)
   vim.o.number = false
   vim.o.signcolumn = "no"
   vim.o.laststatus = 0
+  vim.o.cmdheight = 0
   vim.o.ruler = false
   vim.o.showmode = false
+  vim.o.scrolloff = 2
   vim.o.termguicolors = true
+  vim.opt.fillchars:append({ eob = " " })
   vim.opt.shortmess:append("I")
   view = kinds[S.kind]
   if not view then

@@ -349,6 +349,9 @@ async fn event_loop(
                     dirty = true;
                     if let Some(out) = app.on_key(k) {
                         let bytes = match out {
+                            Out::Key(k) if app.focused_win32_input() => {
+                                keys::encode_win32(k).or_else(|| keys::encode(k, app.focused_app_cursor()))
+                            }
                             Out::Key(k) => keys::encode(k, app.focused_app_cursor()),
                             Out::Bytes(b) => Some(b),
                         };

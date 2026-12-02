@@ -683,6 +683,13 @@ impl WsApp {
             .is_some_and(|v| v.parser.screen().bracketed_paste())
     }
 
+    pub fn focused_win32_input(&self) -> bool {
+        self.focused_pane()
+            .and_then(|id| self.slots.get(&id))
+            .and_then(|s| s.view.as_ref())
+            .is_some_and(|v| v.parser.screen().win32_input_mode())
+    }
+
     /// The terminal address recorded for a pane.
     pub(super) fn terminal_of(&self, pane: &str) -> Option<String> {
         self.doc.pane(pane).and_then(|(_, _, p)| p.terminal.clone())
