@@ -35,6 +35,8 @@ enum Msg {
     /// A background start finished (its terminal is recorded in the doc first).
     Started { pane: String, result: Result<String, String> },
     Opened { pane: String, attempt: u64, addr: String, cols: u16, rows: u16, result: Result<Box<AttachStream>, String> },
+    Preview { addr: String, result: Result<String, String> },
+    AgentAction { addr: String, what: &'static str, result: Result<(), String> },
 }
 
 /// What the event loop asks a pane's task to do with its stream.
@@ -280,6 +282,47 @@ async fn event_loop(
                     };
                     dirty = true;
                 }
+                Action::ReadPreview { addr, lines } => match &client {
+                    Some(c) => {
+                        let (c, tx) = (c.clone(), tx.clone());
+                        tokio::spawn(async move {
+                            let result = c.read(&addr, lines).await.map(|r| r.text).map_err(|e| e.to_string());
+                            let _ = tx.send(Msg::Preview { addr, result });
+                        });
+                    }
+                    None => app.on_preview(&addr, Err("not connected to herdr-core".into())),
+                },
+                Action::SendText { addr, text, force } => match &client {
+                    Some(c) => {
+                        let (c, tx) = (c.clone(), tx.clone());
+                        tokio::spawn(async move {
+                            let result = c.send_with(&addr, &text, force).await.map(|_| ()).map_err(|e| e.to_string());
+                            let _ = tx.send(Msg::AgentAction { addr, what: "sent reply", result });
+                        });
+                    }
+                    None => app.on_agent_action(&addr, "sent reply", Err("not connected to herdr-core".into())),
+                },
+                Action::SendKeys { addr, keys } => match &client {
+                    Some(c) => {
+                        let (c, tx) = (c.clone(), tx.clone());
+                        tokio::spawn(async move {
+                            let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+                            let result = c.keys(&addr, &refs).await.map(|_| ()).map_err(|e| e.to_string());
+                            let _ = tx.send(Msg::AgentAction { addr, what: "sent keys", result });
+                        });
+                    }
+                    None => app.on_agent_action(&addr, "sent keys", Err("not connected to herdr-core".into())),
+                },
+                Action::Interrupt { addr } => match &client {
+                    Some(c) => {
+                        let (c, tx) = (c.clone(), tx.clone());
+                        tokio::spawn(async move {
+                            let result = c.interrupt(&addr).await.map(|_| ()).map_err(|e| e.to_string());
+                            let _ = tx.send(Msg::AgentAction { addr, what: "interrupted", result });
+                        });
+                    }
+                    None => app.on_agent_action(&addr, "interrupted", Err("not connected to herdr-core".into())),
+                },
             }
         }
 
@@ -438,6 +481,8 @@ async fn event_loop(
                         app.on_opened(&id, attempt, Err(e));
                     }
                 },
+                Msg::Preview { addr, result } => app.on_preview(&addr, result),
+                Msg::AgentAction { addr, what, result } => app.on_agent_action(&addr, what, result),
             } }
             Some(first) = out_rx.recv() => {
                 // Output of a pane that is not on screen changes nothing we draw.

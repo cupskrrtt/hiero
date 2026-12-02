@@ -4,7 +4,8 @@
 use crate::theme::Theme;
 use crate::widgets::{dim_backdrop, draw_input, draw_multiline, draw_vt};
 use crate::workspace::WsStatus;
-use crate::ws_app::{ConfirmKind, Dialog, Focus, Form, Row, WsApp};
+use crate::ws_app::{ConfirmKind, Dialog, Focus, Form, InboxState, Row, WsApp, format_elapsed, now_ms};
+use hc_client::AgentState;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -277,6 +278,7 @@ pub fn draw(f: &mut Frame, app: &WsApp, theme: &Theme) {
         Some(Dialog::Form(form)) => draw_form(f, form, f.area(), theme),
         Some(Dialog::Confirm { kind, message }) => draw_confirm(f, f.area(), kind, message, theme),
         Some(Dialog::Theme { index, .. }) => draw_theme_picker(f, f.area(), *index, theme),
+        Some(Dialog::Inbox(inbox)) => draw_inbox(f, app, inbox, f.area(), theme),
         None => {}
     }
 }
@@ -764,12 +766,30 @@ fn draw_pane(f: &mut Frame, app: &WsApp, id: &str, r: Rect, is_focused: bool, in
         title_right.push(Span::raw(" "));
     }
     let mut color = theme.border_style(is_focused, in_workspace);
+    let telemetry = ended.is_none().then(|| app.pane_telemetry(id)).flatten();
     if let Some(why) = ended {
         title_right.push(Span::styled(
             format!(" ✗ ended: {why} "),
             Style::new().bg(theme.surface).fg(theme.error).bold(),
         ));
         color = Style::new().fg(theme.error);
+    } else if copy.is_none()
+        && let Some((status, status_ms)) = telemetry
+    {
+        if let Some(pct) = status.progress {
+            let pct = pct.min(100);
+            let bar_color = if pct >= 100 { theme.success } else { theme.warning };
+            title_right.push(Span::styled(
+                format!(" {} {pct}% ", progress_bar(pct)),
+                Style::new().fg(bar_color).bold(),
+            ));
+        }
+        let state = AgentState::from_word(&status.state);
+        if matches!(state, AgentState::Working | AgentState::Blocked | AgentState::Error)
+            && let Some(elapsed) = format_elapsed(status_ms, now_ms())
+        {
+            title_right.push(Span::styled(format!(" {elapsed} "), theme.muted_style()));
+        }
     }
     let addr_span = view.map(|v| Span::styled(format!(" {} ", v.addr), theme.muted_style()));
 
@@ -831,6 +851,30 @@ fn draw_pane(f: &mut Frame, app: &WsApp, id: &str, r: Rect, is_focused: bool, in
             " Enter: retry "
         };
         block = block.title_bottom(Line::from(Span::styled(hint, theme.muted_style())).right_aligned());
+    } else if let Some((status, _)) = telemetry {
+        let state = AgentState::from_word(&status.state);
+        let msg = status.msg.trim();
+        let kind = status.kind.as_deref().filter(|k| !k.is_empty());
+        let label = match (kind, msg.is_empty()) {
+            (Some(k), false) => Some(format!("{k}: {msg}")),
+            (Some(k), true) => Some(k.to_string()),
+            (None, false) => Some(msg.to_string()),
+            (None, true) => None,
+        };
+        if let Some(text) = label {
+            let max_w = r.width.saturating_sub(6) as usize;
+            if max_w >= 6 {
+                let style = match state {
+                    AgentState::Blocked | AgentState::Error => Style::new().bg(theme.surface).fg(theme.error).bold(),
+                    AgentState::Done => Style::new().fg(theme.success),
+                    _ => theme.muted_style(),
+                };
+                block = block.title_bottom(Line::from(Span::styled(
+                    format!(" {} ", truncate_end(&text, max_w)),
+                    style,
+                )));
+            }
+        }
     }
     let inner = block.inner(r);
     f.render_widget(block, r);
@@ -982,10 +1026,14 @@ fn draw_bottom(f: &mut Frame, app: &WsApp, area: Rect, theme: &Theme) {
     }
 
     let mut right_spans: Vec<Span> = Vec::new();
-    if let Some((p, w, extra)) = app.attention_summary() {
+    if let Some((p, w, detail, extra)) = app.attention_detail() {
         let more = if extra > 0 { format!(" +{extra}") } else { String::new() };
+        let why = detail
+            .as_deref()
+            .map(|d| format!(" · {}", truncate_end(d, 22)))
+            .unwrap_or_default();
         right_spans.push(Span::styled(
-            format!(" ◐ {p} › {w}{more} "),
+            format!(" ◐ {p} › {w}{why}{more} "),
             Style::new().bg(theme.surface).fg(theme.error).bold(),
         ));
         right_spans.push(Span::styled("  ", theme.bar_style()));
@@ -1063,7 +1111,7 @@ fn draw_prefix_sheet(f: &mut Frame, area: Rect, prefix: &str, theme: &Theme) {
     let groups: [(&str, &[(&str, &str)]); 4] = [
         ("Panes", &[("v/s", "split (V/S)"), ("hjkl", "move"), ("HJKL", "resize"), ("z", "zoom"), ("c", "copy"), ("R/x", "rename/close")]),
         ("Tabs", &[("t/T", "new tab"), ("1-9", "go to tab"), ("[ ]", "prev/next"), ("r", "rename"), ("X", "close tab")]),
-        ("Workspace", &[("w", "sidebar"), ("m", "rail/pin"), ("b", "hide/show"), ("</>", "width"), ("n/N", "new ws/proj"), ("a", "next alert")]),
+        ("Workspace", &[("w", "sidebar"), ("m", "rail/pin"), ("b", "hide/show"), ("</>", "width"), ("n/N", "new ws/proj"), ("a/i", "alert/inbox")]),
         ("App", &[("e", "project env"), ("C", "theme"), ("?", "all keys"), ("^l", "redraw"), ("q", "quit")]),
     ];
 
@@ -1235,6 +1283,283 @@ fn draw_theme_picker(f: &mut Frame, area: Rect, selected: usize, theme: &Theme) 
     }
 }
 
+/// Compact 4-cell progress bar for `0..=100` agent progress.
+fn progress_bar(pct: u8) -> &'static str {
+    match pct {
+        0..=12 => "▱▱▱▱",
+        13..=37 => "▰▱▱▱",
+        38..=62 => "▰▰▱▱",
+        63..=87 => "▰▰▰▱",
+        _ => "▰▰▰▰",
+    }
+}
+
+fn agent_dot(state: AgentState, frame: usize, theme: &Theme) -> Span<'static> {
+    match state {
+        AgentState::Blocked | AgentState::Error => Span::styled("◐", Style::new().fg(theme.error).bold()),
+        AgentState::Done => Span::styled("✓", Style::new().fg(theme.success)),
+        AgentState::Working => Span::styled(SPINNER[frame % SPINNER.len()], Style::new().fg(theme.warning)),
+        AgentState::Idle => Span::styled("○", theme.muted_style()),
+        AgentState::Unknown => Span::styled("·", Style::new().fg(theme.border)),
+    }
+}
+
+fn draw_inbox(f: &mut Frame, app: &WsApp, inbox: &InboxState, area: Rect, theme: &Theme) {
+    if area.width < 24 || area.height < 8 {
+        return;
+    }
+    let entries = app.inbox_entries(inbox.show_all);
+    let cursor = if entries.is_empty() { 0 } else { inbox.cursor.min(entries.len() - 1) };
+    let selected = entries.get(cursor);
+    let now = now_ms();
+
+    let w = (area.width * 88 / 100).clamp(44, 118).min(area.width.saturating_sub(2));
+    let h = (area.height * 78 / 100).clamp(12, 34).min(area.height.saturating_sub(2));
+    let r = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
+
+    dim_backdrop(f, area);
+    f.render_widget(Clear, r);
+
+    let mode_tag = if inbox.show_all { "all live" } else { "agents" };
+    let title = format!(" Agent Inbox · {} {} ", entries.len(), mode_tag);
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_type(theme.border_popup)
+        .border_style(Style::new().fg(theme.popup_border))
+        .padding(Padding::horizontal(1))
+        .title(Span::styled(title, Style::new().fg(theme.popup_border).bold()));
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+
+    let [body, _, footer] = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+
+    // Split body into Agent List + Live Preview (side-by-side when wide, stacked when narrow).
+    let (list_area, preview_area) = if body.width >= 66 {
+        let [l, _, p] = Layout::horizontal([
+            Constraint::Percentage(42),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
+        .areas(body);
+        // Subtle vertical divider between list and preview.
+        let div_x = l.x + l.width;
+        let buf = f.buffer_mut();
+        for y in body.y..body.y + body.height {
+            if let Some(cell) = buf.cell_mut((div_x, y)) {
+                cell.set_symbol("│").set_style(Style::new().fg(theme.border));
+            }
+        }
+        (l, p)
+    } else {
+        let [l, p] = Layout::vertical([Constraint::Percentage(45), Constraint::Min(1)]).areas(body);
+        (l, p)
+    };
+
+    // ---- Left: Agent List ----
+    if entries.is_empty() {
+        let msg = if inbox.show_all {
+            vec![
+                Line::from(Span::styled("No live terminals in herdr-core.", theme.muted_style())),
+                Line::from(""),
+                Line::from(Span::styled("Open a workspace or start a pane first.", theme.muted_style())),
+            ]
+        } else {
+            vec![
+                Line::from(Span::styled("No agents reporting status yet.", theme.muted_style())),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("Press ", theme.muted_style()),
+                    Span::styled("u", theme.keycap()),
+                    Span::styled(" to show all live terminals", theme.muted_style()),
+                ]),
+            ]
+        };
+        draw_centered(f, list_area, msg);
+    } else {
+        let row_h = 2usize;
+        let visible = (list_area.height as usize / row_h).max(1);
+        let top = cursor.saturating_sub(visible / 2).min(entries.len().saturating_sub(visible));
+        for (entry_idx, entry) in entries.iter().enumerate().skip(top).take(visible) {
+            let y = list_area.y + ((entry_idx - top) * row_h) as u16;
+            if y >= list_area.y + list_area.height {
+                break;
+            }
+            let is_sel = entry_idx == cursor;
+            let row_bg = if is_sel { theme.sidebar_cursor_style() } else { Style::new() };
+            let r1 = Rect::new(list_area.x, y, list_area.width, 1);
+            if is_sel {
+                f.render_widget(Paragraph::new("").style(row_bg), r1);
+            }
+
+            let elapsed = format_elapsed(entry.status_ms, now);
+            let right_meta = match elapsed {
+                Some(el) => format!("{el} {}", entry.addr),
+                None => entry.addr.clone(),
+            };
+            let right_w = right_meta.len() as u16 + 1;
+            let [l1, m1] = Layout::horizontal([Constraint::Min(1), Constraint::Length(right_w.min(r1.width / 2))]).areas(r1);
+
+            let mark = if is_sel { Span::styled("▎", Style::new().fg(theme.accent)) } else { Span::raw(" ") };
+            let title_budget = l1.width.saturating_sub(4) as usize;
+            let loc_str = format!("{} › {}", entry.project_name, entry.workspace_name);
+            let title_style = if is_sel { Style::new().fg(theme.text).bold() } else { Style::new().fg(theme.text) };
+            let line1 = Line::from(vec![
+                mark,
+                Span::raw(" "),
+                agent_dot(entry.state, app.anim_frame, theme),
+                Span::raw(" "),
+                Span::styled(truncate_end(&loc_str, title_budget), title_style),
+            ]);
+            f.render_widget(Paragraph::new(line1).style(row_bg), l1);
+            f.render_widget(
+                Paragraph::new(Span::styled(right_meta, theme.muted_style()))
+                    .alignment(Alignment::Right)
+                    .style(row_bg),
+                m1,
+            );
+
+            // Second line: pane label, kind/progress badge, and status message.
+            if y + 1 < list_area.y + list_area.height {
+                let r2 = Rect::new(list_area.x, y + 1, list_area.width, 1);
+                if is_sel {
+                    f.render_widget(Paragraph::new("").style(row_bg), r2);
+                }
+                let mut spans = vec![Span::raw("    ")];
+                let mut used = 4usize;
+                let max_w = r2.width as usize;
+
+                if let Some(st) = &entry.status {
+                    if let Some(kind) = st.kind.as_deref().filter(|k| !k.is_empty()) {
+                        let tag = format!("[{kind}] ");
+                        used += tag.len();
+                        spans.push(Span::styled(tag, Style::new().fg(theme.error).bold()));
+                    }
+                    if let Some(pct) = st.progress {
+                        let tag = format!("{}% ", pct.min(100));
+                        used += tag.len();
+                        spans.push(Span::styled(tag, Style::new().fg(theme.warning).bold()));
+                    }
+                    let msg = st.msg.trim();
+                    let detail = if !msg.is_empty() { msg } else { entry.pane_label.as_str() };
+                    let budget = max_w.saturating_sub(used);
+                    if budget > 0 {
+                        spans.push(Span::styled(truncate_end(detail, budget), theme.muted_style()));
+                    }
+                } else {
+                    let budget = max_w.saturating_sub(used);
+                    if budget > 0 {
+                        spans.push(Span::styled(truncate_end(&entry.pane_label, budget), theme.muted_style()));
+                    }
+                }
+                f.render_widget(Paragraph::new(Line::from(spans)).style(row_bg), r2);
+            }
+        }
+    }
+
+    // ---- Right: Live Preview ----
+    if let Some(entry) = selected {
+        let [hdr_area, body_area] = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(preview_area);
+        let mut hdr_spans = vec![
+            Span::raw(" "),
+            agent_dot(entry.state, app.anim_frame, theme),
+            Span::raw(" "),
+            Span::styled(entry.pane_label.clone(), Style::new().fg(theme.text).bold()),
+            Span::styled(format!("  {}", entry.addr), theme.muted_style()),
+        ];
+        if let Some(st) = &entry.status {
+            if !st.app.is_empty() {
+                hdr_spans.push(Span::styled(format!(" · {}", st.app), Style::new().fg(theme.accent)));
+            }
+            if let Some(pct) = st.progress {
+                hdr_spans.push(Span::styled(format!("  {} {}%", progress_bar(pct), pct.min(100)), Style::new().fg(theme.warning)));
+            }
+        }
+        if entry.turn > 0 {
+            hdr_spans.push(Span::styled(format!(" · turn {}", entry.turn), theme.muted_style()));
+        }
+        let rule = "─".repeat(hdr_area.width.saturating_sub(1) as usize);
+        f.render_widget(
+            Paragraph::new(vec![
+                Line::from(hdr_spans),
+                Line::from(Span::styled(format!(" {rule}"), Style::new().fg(theme.border))),
+            ]),
+            hdr_area,
+        );
+
+        let content_area = Rect::new(
+            body_area.x.saturating_add(1),
+            body_area.y,
+            body_area.width.saturating_sub(1),
+            body_area.height,
+        );
+        match &inbox.preview {
+            None => {
+                f.render_widget(Paragraph::new(Span::styled("Loading preview…", theme.muted_style())), content_area);
+            }
+            Some(Err(e)) => {
+                f.render_widget(
+                    Paragraph::new(Span::styled(format!("✗ preview failed: {e}"), Style::new().fg(theme.error)))
+                        .wrap(Wrap { trim: false }),
+                    content_area,
+                );
+            }
+            Some(Ok(text)) => {
+                let raw_lines: Vec<&str> = text.lines().collect();
+                // Trim trailing empty lines so the real prompt/output sits at the bottom.
+                let end = raw_lines.iter().rposition(|l| !l.trim().is_empty()).map_or(0, |i| i + 1);
+                let trimmed = &raw_lines[..end];
+                let h_lines = content_area.height as usize;
+                let start = trimmed.len().saturating_sub(h_lines);
+                let lines: Vec<Line<'static>> = if trimmed.is_empty() {
+                    vec![Line::from(Span::styled("(empty screen)", theme.muted_style()))]
+                } else {
+                    trimmed[start..]
+                        .iter()
+                        .map(|l| Line::from(truncate_end(l, content_area.width as usize)))
+                        .collect()
+                };
+                f.render_widget(Paragraph::new(lines), content_area);
+            }
+        }
+    } else {
+        draw_centered(f, preview_area, vec![Line::from(Span::styled("Select a terminal to preview", theme.muted_style()))]);
+    }
+
+    // ---- Footer: Quick-Reply / Note / Action Hints ----
+    if let Some(reply) = &inbox.reply {
+        let [lbl, inp, hint] = Layout::horizontal([
+            Constraint::Length(9),
+            Constraint::Min(1),
+            Constraint::Length(24),
+        ])
+        .areas(footer);
+        f.render_widget(Paragraph::new(Span::styled(" reply › ", Style::new().fg(theme.accent).bold())), lbl);
+        draw_input(f, inp, reply, "type reply to agent…", true, theme);
+        f.render_widget(
+            Paragraph::new(Span::styled(" enter send · esc cancel", theme.muted_style())).alignment(Alignment::Right),
+            hint,
+        );
+    } else if let Some((msg, is_err)) = &inbox.note {
+        let (icon, color) = if *is_err { ("✗", theme.error) } else { ("●", theme.success) };
+        f.render_widget(Paragraph::new(Span::styled(format!(" {icon} {msg}"), Style::new().fg(color))), footer);
+    } else {
+        let mut hints = Vec::new();
+        push_hint(&mut hints, "enter", "jump", theme);
+        push_hint(&mut hints, "y/n", "approve/deny", theme);
+        push_hint(&mut hints, "s", "reply", theme);
+        push_hint(&mut hints, "^c", "interrupt", theme);
+        push_hint(&mut hints, "r", "refresh", theme);
+        push_hint(&mut hints, "u", if inbox.show_all { "agents" } else { "all" }, theme);
+        push_hint(&mut hints, "esc", "close", theme);
+        f.render_widget(Paragraph::new(Line::from(hints)), footer);
+    }
+}
+
 /// The help text. It is taller than a small screen, so it scrolls.
 pub fn help_lines(prefix: &str) -> Vec<Line<'static>> {
     help_lines_themed(prefix, &Theme::default())
@@ -1267,6 +1592,7 @@ fn help_lines_themed(prefix: &str, theme: &Theme) -> Vec<Line<'static>> {
         row("< / >", "narrower / wider sidebar"),
         row("n / N", "new workspace in this project / new project"),
         row("a", "jump to the next workspace needing attention"),
+        row("i", "open the global Agent Inbox (preview, approve, quick-reply)"),
         row("C", "preview and switch theme preset live"),
         row("?", "this help            q  quit Hiero (terminals keep running)"),
         row("ctrl+l", "clear and redraw the screen (resyncs live panes)"),
@@ -1287,6 +1613,7 @@ fn help_lines_themed(prefix: &str, theme: &Theme) -> Vec<Line<'static>> {
         hdr("Sidebar".into()),
         row("j k, ↑ ↓", "move                 enter  open workspace / fold project"),
         row("a / A", "add workspace / add project"),
+        row("i", "open the global Agent Inbox"),
         row("r / D", "rename / delete (asks about its terminals)"),
         row("e", "edit the project's env vars (ctrl+s saves)"),
         row("J / K", "move down / up       z  fold project"),
@@ -1558,5 +1885,64 @@ mod tests {
         let match_bg = theme.copy_match().bg;
         let has_match = (2..28).any(|y| (27..99).any(|x| Some(buf[(x, y)].bg) == match_bg));
         assert!(has_match, "expected search match highlight");
+    }
+
+    #[test]
+    fn inbox_modal_and_pane_telemetry_render() {
+        let mut app = sample_app();
+        app.focus = Focus::Workspace;
+        // Attach a live terminal with progress & blocked message to pane `pn1`.
+        if let Layout::Pane(p) = &mut app.doc.projects[0].workspaces[0].tabs[0].layout {
+            p.terminal = Some("t1".into());
+        }
+        let t = hc_client::Terminal {
+            address: "t1".into(),
+            name: None,
+            labels: Default::default(),
+            argv: vec!["claude".into()],
+            cwd: "/tmp".into(),
+            state: hc_client::TerminalState::Live,
+            created_ms: 0,
+            finished_ms: None,
+            cols: 80,
+            rows: 24,
+            title: String::new(),
+            turn: 4,
+            status: Some(hc_client::Status {
+                state: "blocked".into(),
+                app: "claude".into(),
+                kind: Some("permission".into()),
+                msg: "Allow Bash?".into(),
+                progress: Some(50),
+                title: String::new(),
+            }),
+            status_ms: Some(1_000),
+            records: Default::default(),
+            reported: true,
+            foreground: None,
+            pid: None,
+            parent: None,
+            template: None,
+            keep: false,
+            reason: None,
+            exit_code: None,
+            signal: None,
+        };
+        app.set.reset(1, vec![t]);
+
+        let theme = Theme::default();
+        let lines = render_lines(&app, &theme);
+        let screen = lines.join("\n");
+        assert!(screen.contains("▰▰▱▱ 50%"), "expected progress bar in pane header: {screen}");
+        assert!(screen.contains("permission: Allow Bash?"), "expected status pill on pane border: {screen}");
+
+        // Open the Agent Inbox modal and populate preview text.
+        app.open_inbox();
+        app.on_preview("t1", Ok("Do you want to run `cargo test`? (y/n)".into()));
+        let lines = render_lines(&app, &theme);
+        let screen = lines.join("\n");
+        assert!(screen.contains("Agent Inbox"), "expected inbox title: {screen}");
+        assert!(screen.contains("Do you want to run `cargo test`?"), "expected preview content: {screen}");
+        assert!(screen.contains("approve/deny"), "expected inbox footer hints: {screen}");
     }
 }

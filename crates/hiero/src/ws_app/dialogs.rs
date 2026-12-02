@@ -55,6 +55,30 @@ impl WsApp {
         self.dialog = Some(Dialog::Theme { index, previous });
     }
 
+    pub fn open_inbox(&mut self) {
+        let mut show_all = false;
+        let mut entries = self.inbox_entries(false);
+        if entries.is_empty() {
+            let all = self.inbox_entries(true);
+            if !all.is_empty() {
+                show_all = true;
+                entries = all;
+            }
+        }
+        let preview_addr = entries.first().map(|e| e.addr.clone());
+        if let Some(addr) = &preview_addr {
+            self.actions.push(Action::ReadPreview { addr: addr.clone(), lines: 24 });
+        }
+        self.dialog = Some(Dialog::Inbox(InboxState {
+            cursor: 0,
+            show_all,
+            preview_addr,
+            preview: None,
+            reply: None,
+            note: None,
+        }));
+    }
+
     pub(super) fn rename_form(&mut self) {
         let (id, what, name) = match self.selected() {
             Some(Row::Project(id)) => {
@@ -212,7 +236,193 @@ impl WsApp {
                     _ => {}
                 }
             }
+            Some(Dialog::Inbox(_)) => self.inbox_key(k),
             None => {}
+        }
+    }
+
+    fn inbox_key(&mut self, k: KeyEvent) {
+        let (show_all, in_reply) = match &self.dialog {
+            Some(Dialog::Inbox(inbox)) => (inbox.show_all, inbox.reply.is_some()),
+            _ => return,
+        };
+        let entries = self.inbox_entries(show_all);
+
+        if in_reply {
+            let mut send: Option<(String, String)> = None;
+            if let Some(Dialog::Inbox(inbox)) = &mut self.dialog {
+                match k.code {
+                    KeyCode::Esc => {
+                        inbox.reply = None;
+                    }
+                    KeyCode::Enter => {
+                        let text = inbox.reply.as_ref().map(|r| r.value().trim().to_string()).unwrap_or_default();
+                        inbox.reply = None;
+                        if !text.is_empty()
+                            && let Some(entry) = entries.get(inbox.cursor.min(entries.len().saturating_sub(1)))
+                        {
+                            inbox.note = Some((format!("sending reply → {}…", entry.addr), false));
+                            send = Some((entry.addr.clone(), text));
+                        }
+                    }
+                    _ => {
+                        if let Some(input) = &mut inbox.reply {
+                            input.handle(k);
+                        }
+                    }
+                }
+            }
+            if let Some((addr, text)) = send {
+                self.actions.push(Action::SendText { addr, text, force: true });
+            }
+            return;
+        }
+
+        // Navigation & triage keys.
+        let mut jump: Option<(String, usize, String)> = None;
+        let mut fetch_preview: Option<String> = None;
+        let mut action: Option<Action> = None;
+        let mut close = false;
+
+        if let Some(Dialog::Inbox(inbox)) = &mut self.dialog {
+            if !entries.is_empty() && inbox.cursor >= entries.len() {
+                inbox.cursor = entries.len() - 1;
+            }
+            let selected = entries.get(inbox.cursor);
+
+            match k.code {
+                KeyCode::Esc | KeyCode::Char('q') => close = true,
+                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if let Some(e) = selected {
+                        inbox.note = Some((format!("interrupting {}…", e.addr), false));
+                        action = Some(Action::Interrupt { addr: e.addr.clone() });
+                    }
+                }
+                KeyCode::Char('K') => {
+                    if let Some(e) = selected {
+                        inbox.note = Some((format!("interrupting {}…", e.addr), false));
+                        action = Some(Action::Interrupt { addr: e.addr.clone() });
+                    }
+                }
+                KeyCode::Char('j') | KeyCode::Down if !entries.is_empty() => {
+                    inbox.cursor = (inbox.cursor + 1) % entries.len();
+                    inbox.note = None;
+                    let addr = entries[inbox.cursor].addr.clone();
+                    if inbox.preview_addr.as_deref() != Some(addr.as_str()) {
+                        inbox.preview_addr = Some(addr.clone());
+                        inbox.preview = None;
+                        fetch_preview = Some(addr);
+                    }
+                }
+                KeyCode::Char('k') | KeyCode::Up if !entries.is_empty() => {
+                    inbox.cursor = (inbox.cursor + entries.len() - 1) % entries.len();
+                    inbox.note = None;
+                    let addr = entries[inbox.cursor].addr.clone();
+                    if inbox.preview_addr.as_deref() != Some(addr.as_str()) {
+                        inbox.preview_addr = Some(addr.clone());
+                        inbox.preview = None;
+                        fetch_preview = Some(addr);
+                    }
+                }
+                KeyCode::Char('g') | KeyCode::Home if !entries.is_empty() => {
+                    inbox.cursor = 0;
+                    inbox.note = None;
+                    let addr = entries[0].addr.clone();
+                    if inbox.preview_addr.as_deref() != Some(addr.as_str()) {
+                        inbox.preview_addr = Some(addr.clone());
+                        inbox.preview = None;
+                        fetch_preview = Some(addr);
+                    }
+                }
+                KeyCode::Char('G') | KeyCode::End if !entries.is_empty() => {
+                    inbox.cursor = entries.len() - 1;
+                    inbox.note = None;
+                    let addr = entries[inbox.cursor].addr.clone();
+                    if inbox.preview_addr.as_deref() != Some(addr.as_str()) {
+                        inbox.preview_addr = Some(addr.clone());
+                        inbox.preview = None;
+                        fetch_preview = Some(addr);
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(e) = selected {
+                        if let Some(loc) = e.location.clone() {
+                            jump = Some(loc);
+                            close = true;
+                        } else {
+                            inbox.note = Some((format!("{} is not attached to a Hiero pane", e.addr), true));
+                        }
+                    }
+                }
+                KeyCode::Char('s' | '/') => {
+                    if selected.is_some() {
+                        inbox.reply = Some(TextInput::new(""));
+                        inbox.note = None;
+                    }
+                }
+                KeyCode::Char('y') => {
+                    if let Some(e) = selected {
+                        inbox.note = Some((format!("approving (y) → {}…", e.addr), false));
+                        action = Some(Action::SendKeys {
+                            addr: e.addr.clone(),
+                            keys: vec!["y".into(), "enter".into()],
+                        });
+                    }
+                }
+                KeyCode::Char('n') => {
+                    if let Some(e) = selected {
+                        inbox.note = Some((format!("denying (n) → {}…", e.addr), false));
+                        action = Some(Action::SendKeys {
+                            addr: e.addr.clone(),
+                            keys: vec!["n".into(), "enter".into()],
+                        });
+                    }
+                }
+                KeyCode::Char('r') => {
+                    if let Some(e) = selected {
+                        inbox.preview_addr = Some(e.addr.clone());
+                        inbox.preview = None;
+                        inbox.note = None;
+                        fetch_preview = Some(e.addr.clone());
+                    }
+                }
+                KeyCode::Char('u' | 'a') => {
+                    inbox.show_all = !inbox.show_all;
+                    inbox.cursor = 0;
+                    inbox.note = None;
+                    inbox.preview = None;
+                    inbox.preview_addr = None;
+                }
+                _ => {}
+            }
+        }
+
+        // If `u`/`a` toggled the filter, fetch preview for the new top entry.
+        if !close && matches!(k.code, KeyCode::Char('u' | 'a')) {
+            let new_show_all = match &self.dialog {
+                Some(Dialog::Inbox(inbox)) => inbox.show_all,
+                _ => return,
+            };
+            let next_entries = self.inbox_entries(new_show_all);
+            if let Some(first) = next_entries.first()
+                && let Some(Dialog::Inbox(inbox)) = &mut self.dialog
+            {
+                inbox.preview_addr = Some(first.addr.clone());
+                fetch_preview = Some(first.addr.clone());
+            }
+        }
+
+        if close {
+            self.dialog = None;
+        }
+        if let Some((ws_id, tab_idx, pane_id)) = jump {
+            self.jump_to_pane(&ws_id, tab_idx, &pane_id);
+        }
+        if let Some(addr) = fetch_preview {
+            self.actions.push(Action::ReadPreview { addr, lines: 24 });
+        }
+        if let Some(act) = action {
+            self.actions.push(act);
         }
     }
 

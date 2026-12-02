@@ -43,6 +43,12 @@ impl WsApp {
                 f.error = None;
                 None
             }
+            Some(Dialog::Inbox(inbox)) => {
+                if let Some(input) = &mut inbox.reply {
+                    input.insert_str(text);
+                }
+                None
+            }
             Some(_) => None,
             None => to_pane.then(|| text.to_string()),
         }
@@ -74,6 +80,7 @@ impl WsApp {
             KeyCode::Char('n') => self.add_workspace_form(),
             KeyCode::Char('N') => self.add_project_form(),
             KeyCode::Char('a') => self.jump_attention(),
+            KeyCode::Char('i') => self.open_inbox(),
             KeyCode::Char('C') => self.theme_picker(),
             KeyCode::Char('e') => self.env_form(),
             KeyCode::Char('t') => self.new_tab(None),
@@ -302,6 +309,25 @@ impl WsApp {
         }
     }
 
+    /// Jump directly to a specific workspace, tab, and pane (used by the Agent Inbox).
+    pub(super) fn jump_to_pane(&mut self, ws_id: &str, tab_idx: usize, pane_id: &str) {
+        self.sel = ws_id.to_string();
+        self.open_workspace(ws_id);
+        self.focus = Focus::Workspace;
+        self.zoom = None;
+        let mut ops = Vec::new();
+        if self.doc.workspace(ws_id).is_some_and(|(_, w)| w.active_tab != tab_idx) {
+            ops.push(WsOp::SetActiveTab { workspace: ws_id.to_string(), index: tab_idx });
+        }
+        ops.push(WsOp::SetFocus { pane: pane_id.to_string() });
+        if !ops.is_empty() {
+            for op in &ops {
+                let _ = workspace::apply(&mut self.doc, op);
+            }
+            self.actions.push(Action::Update(ops));
+        }
+    }
+
     pub(super) fn rename_pane_form(&mut self) {
         let Some(pane) = self.focused_pane() else {
             self.flash_error("open a workspace first");
@@ -388,6 +414,7 @@ impl WsApp {
             }
             KeyCode::Char('a') => self.add_workspace_form(),
             KeyCode::Char('A') => self.add_project_form(),
+            KeyCode::Char('i') => self.open_inbox(),
             KeyCode::Char('r') => self.rename_form(),
             KeyCode::Char('e') => self.env_form(),
             KeyCode::Char('D') => self.delete_confirm(),

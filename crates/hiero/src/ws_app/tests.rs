@@ -2440,3 +2440,126 @@ fn prefix_ctrl_l_requests_redraw_and_resyncs_visible_panes() {
     assert!(a.actions.iter().any(|act| matches!(act, Action::Redraw)));
     assert!(a.actions.iter().any(|act| matches!(act, Action::Open { plan: Plan::Attach { pane, .. }, .. } if pane == "n-w1")));
 }
+
+fn agent_term(addr: &str, state: &str, kind: Option<&str>, msg: &str, progress: Option<u8>, status_ms: u64) -> Terminal {
+    let mut t = terminal(addr, true);
+    t.status = Some(hc_client::Status {
+        state: state.into(),
+        app: "claude".into(),
+        kind: kind.map(str::to_string),
+        msg: msg.into(),
+        progress,
+        title: String::new(),
+    });
+    t.status_ms = Some(status_ms);
+    t.turn = 3;
+    t
+}
+
+#[test]
+fn inbox_sorts_by_agent_priority_and_fetches_preview() {
+    let mut a = app();
+    let mut doc = a.doc.clone();
+    apply(&mut doc, &WsOp::SetTerminal { pane: "n-w1".into(), terminal: Some("t1".into()) }).unwrap();
+    apply(&mut doc, &WsOp::SetTerminal { pane: "n-w2".into(), terminal: Some("t2".into()) }).unwrap();
+    a.on_doc(doc);
+    a.on_watch(&WatchMsg::Snapshot {
+        seq: 1,
+        terminals: vec![
+            agent_term("t1", "working", None, "running tests", Some(50), 1000),
+            agent_term("t2", "blocked", Some("permission"), "Allow Bash?", None, 2000),
+        ],
+    });
+    a.actions.clear();
+
+    // Open inbox via prefix `i`: blocked `t2` must sort ahead of working `t1`.
+    pk(&mut a, 'i');
+    assert!(matches!(a.dialog, Some(Dialog::Inbox(_))));
+    let entries = a.inbox_entries(false);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].addr, "t2");
+    assert_eq!(entries[1].addr, "t1");
+    assert!(a.actions.iter().any(|act| matches!(act, Action::ReadPreview { addr, .. } if addr == "t2")));
+
+    // Receive preview for `t2`, then move cursor down to `t1` -> fetches `t1` preview.
+    a.on_preview("t2", Ok("Allow Bash command? (y/n)".into()));
+    if let Some(Dialog::Inbox(inbox)) = &a.dialog {
+        assert_eq!(inbox.preview.as_ref().unwrap().as_ref().unwrap(), "Allow Bash command? (y/n)");
+    }
+    a.actions.clear();
+    a.on_key(key('j'));
+    assert!(a.actions.iter().any(|act| matches!(act, Action::ReadPreview { addr, .. } if addr == "t1")));
+}
+
+#[test]
+fn inbox_quick_approve_reply_interrupt_and_jump() {
+    let mut a = app();
+    let mut doc = a.doc.clone();
+    apply(&mut doc, &WsOp::SetTerminal { pane: "n-w2".into(), terminal: Some("t2".into()) }).unwrap();
+    a.on_doc(doc);
+    a.on_watch(&WatchMsg::Snapshot {
+        seq: 1,
+        terminals: vec![agent_term("t2", "blocked", Some("permission"), "Allow Bash?", None, 2000)],
+    });
+    pk(&mut a, 'i');
+    a.actions.clear();
+
+    // Quick approve (`y`) sends `["y", "enter"]`.
+    a.on_key(key('y'));
+    assert!(matches!(&a.actions[..], [Action::SendKeys { addr, keys }] if addr == "t2" && keys == &["y", "enter"]));
+    a.actions.clear();
+
+    // Quick-reply (`s`, type text, `Enter`) sends `SendText` with `force: true`.
+    a.on_key(key('s'));
+    for ch in "go ahead".chars() {
+        a.on_key(key(ch));
+    }
+    a.on_key(code(KeyCode::Enter));
+    assert!(matches!(&a.actions[..], [Action::SendText { addr, text, force: true }] if addr == "t2" && text == "go ahead"));
+    a.actions.clear();
+
+    // Interrupt (`Ctrl+C`) emits `Action::Interrupt`.
+    a.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert!(matches!(&a.actions[..], [Action::Interrupt { addr }] if addr == "t2"));
+    a.actions.clear();
+
+    // `Enter` closes the inbox and jumps straight to workspace `w2` and pane `n-w2`.
+    a.on_key(code(KeyCode::Enter));
+    assert!(a.dialog.is_none());
+    assert_eq!(a.open.as_deref(), Some("w2"));
+    assert_eq!(a.focus, Focus::Workspace);
+}
+
+#[test]
+fn inbox_toggles_all_live_terminals_including_unmanaged() {
+    let mut a = app();
+    let mut doc = a.doc.clone();
+    apply(&mut doc, &WsOp::SetTerminal { pane: "n-w1".into(), terminal: Some("t1".into()) }).unwrap();
+    a.on_doc(doc);
+    let mut unmanaged = terminal("t9", true);
+    unmanaged.parent = Some("t1".into());
+    a.on_watch(&WatchMsg::Snapshot {
+        seq: 1,
+        terminals: vec![
+            agent_term("t1", "working", None, "building", None, 1000),
+            unmanaged,
+        ],
+    });
+    assert_eq!(a.inbox_entries(false).len(), 1);
+    assert_eq!(a.inbox_entries(true).len(), 2);
+
+    pk(&mut a, 'i');
+    a.on_key(key('u'));
+    let Some(Dialog::Inbox(inbox)) = &a.dialog else { panic!() };
+    assert!(inbox.show_all);
+}
+
+#[test]
+fn format_elapsed_formats_units_cleanly() {
+    assert_eq!(format_elapsed(None, 10_000), None);
+    assert_eq!(format_elapsed(Some(0), 10_000), None);
+    assert_eq!(format_elapsed(Some(1_000), 13_000).as_deref(), Some("12s"));
+    assert_eq!(format_elapsed(Some(1), 180_001).as_deref(), Some("3m"));
+    assert_eq!(format_elapsed(Some(1_000), 7_201_000).as_deref(), Some("2h"));
+    assert_eq!(format_elapsed(Some(1_000), 172_801_000).as_deref(), Some("2d"));
+}

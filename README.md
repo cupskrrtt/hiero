@@ -87,8 +87,12 @@ The bottom bar shows `prefix` until the next key.
 | `c` / `PgUp` | [copy mode](#copy-mode): scroll back through the pane, select and copy (`PgUp` starts a page up) |
 | `w` | switch between sidebar and workspace (shows a hidden sidebar) |
 | `b` | hide or show the sidebar |
+| `m` | toggle compact live agent rail vs pinned sidebar |
 | `<` / `>` | narrower / wider sidebar (4 columns a step, 16 to 60) |
 | `n` / `N` | new workspace in this project / new project |
+| `a` | jump to the next workspace needing attention |
+| `i` | open the global **Agent Inbox** (live preview, quick approve/deny, inline reply, interrupt, jump) |
+| `C` | preview and switch theme preset live |
 | `?` | help |
 | `q` | quit Hiero; the terminals keep running |
 | `ctrl+b` | send `ctrl+b` itself to the program |
@@ -104,6 +108,7 @@ workspace instead.
 | `j` `k`, `↑` `↓`, `g` `G`, `Home` `End` | move |
 | `Enter` | open a workspace; on a project, fold or unfold it |
 | `a` / `A` | add a workspace to this project / add a project |
+| `i` | open the global Agent Inbox |
 | `r` | rename |
 | `e` | edit the project's environment variables (as above) |
 | `D` | delete; asks: `y` end its terminals · `k` keep them running · `n` cancel |
