@@ -1,5 +1,6 @@
 //! The workspace screen's event loop: keys, core events, the attached panes.
 
+use crate::theme::Theme;
 use crate::workspace::{self, WsDoc, WsOp};
 use crate::ws_app::{Action, Out, Plan, WsApp};
 use crate::{config, keys, notify, ws_ui};
@@ -142,6 +143,7 @@ async fn event_loop(
     config_error: Option<String>,
 ) -> Result<()> {
     let saved = config::load_ui_state();
+    let theme = config::get().theme();
     let mut app = WsApp::new(config::get().prefix(), saved.workspace);
     app.set_sidebar(saved.sidebar_width, saved.sidebar_hidden);
     app.auto_restore = config::get().workspace.restore;
@@ -310,7 +312,7 @@ async fn event_loop(
         // floods in (slow consoles, ConPTY on Windows): the screen then lags
         // seconds behind and shows old frames mixed with new ones.
         if dirty && !sync_hold && ((rx.is_empty() && out_rx.is_empty()) || last_draw.elapsed() >= FRAME) {
-            paint_frame(term, &app, &mut full_repaint)?;
+            paint_frame(term, &app, &theme, &mut full_repaint)?;
             last_draw = Instant::now();
             dirty = false;
         }
@@ -456,14 +458,14 @@ async fn event_loop(
 /// (synchronized output) so clear + redraw lands atomically on terminals that
 /// support it (Linux terminals and Windows Terminal; legacy Windows consoles
 /// ignore it safely).
-fn paint_frame(term: &mut ratatui::DefaultTerminal, app: &WsApp, full_repaint: &mut bool) -> Result<()> {
+fn paint_frame(term: &mut ratatui::DefaultTerminal, app: &WsApp, theme: &Theme, full_repaint: &mut bool) -> Result<()> {
     let _ = crossterm::queue!(term.backend_mut(), BeginSynchronizedUpdate);
     let res = (|| -> Result<()> {
         if *full_repaint {
             term.clear()?;
             *full_repaint = false;
         }
-        term.draw(|f| ws_ui::draw(f, app))?;
+        term.draw(|f| ws_ui::draw(f, app, theme))?;
         Ok(())
     })();
     let _ = execute!(term.backend_mut(), EndSynchronizedUpdate);

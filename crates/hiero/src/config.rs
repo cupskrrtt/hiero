@@ -3,6 +3,7 @@
 //! partly filled file is fine.
 
 use crate::paths;
+use crate::theme::{Theme, ThemeCfg};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -11,6 +12,7 @@ use std::path::PathBuf;
 pub struct Config {
     pub workspace: WorkspaceCfg,
     pub notify: Notify,
+    pub theme: ThemeCfg,
     /// Sections of an older file that Hiero no longer reads (`load` fills
     /// this in). Not part of the file itself.
     #[serde(skip)]
@@ -130,6 +132,11 @@ impl Config {
     pub fn prefix(&self) -> Prefix {
         Prefix::parse(&self.workspace.prefix).unwrap_or(Prefix::Ctrl('b'))
     }
+
+    /// The resolved UI theme (`load` has checked it).
+    pub fn theme(&self) -> Theme {
+        self.theme.resolve().unwrap_or_default()
+    }
 }
 
 static CONFIG: std::sync::OnceLock<Config> = std::sync::OnceLock::new();
@@ -169,6 +176,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
     let ignored: Vec<String> = REMOVED_SECTIONS.iter().filter(|s| table.remove(**s).is_some()).map(|s| s.to_string()).collect();
     let mut cfg: Config = table.try_into().map_err(|e: toml::de::Error| e.to_string())?;
     Prefix::parse(&cfg.workspace.prefix).map_err(|e| format!("[workspace] {e}"))?;
+    cfg.theme.resolve().map_err(|e| format!("[theme] {e}"))?;
     cfg.ignored = ignored;
     Ok(cfg)
 }
@@ -185,7 +193,7 @@ impl Config {
 }
 
 /// A commented starting file.
-pub const DEFAULT_TOML: &str = r#"# Hiero settings. Delete a line to get its default back.
+pub const DEFAULT_TOML: &str = r##"# Hiero settings. Delete a line to get its default back.
 
 [workspace]
 prefix = "ctrl+b"        # reaches Hiero's controls; ctrl+<letter> (not c, h, i, j, m) or ctrl+space
@@ -198,7 +206,30 @@ bell = true
 desktop = true           # notify-send, or a Windows toast (Windows and WSL)
 # what alerts you: blocked (a workspace needs you, or a program errored), done
 on = ["blocked", "done"]
-"#;
+
+[theme]
+# preset: default, tokyo-night, catppuccin-mocha, gruvbox, nord
+preset = "default"
+# Optional overrides (accept #rrggbb, 0-255, or ANSI color names):
+# accent = "#7aa2f7"
+# accent_dim = "#3d59a1"
+# accent_fg = "#1a1b26"
+# border = "#3b4261"
+# popup_border = "#7dcfff"
+# warning = "#e0af68"
+# warning_fg = "#1a1b26"
+# error = "#f7768e"
+# error_fg = "#1a1b26"
+# success = "#9ece6a"
+# muted = "#565f89"       # or "none" for terminal dim
+# input_bg = "#24283b"
+# selection_bg = "#33467c"
+# selection_fg = "#c0caf5"
+# cursor_bg = "#292e42"   # or "none" for reversed video
+# border_focused = "rounded"   # plain, rounded, thick, double
+# border_unfocused = "rounded"
+# border_popup = "rounded"
+"##;
 
 // ---- per-viewer UI state --------------------------------------------------------
 
@@ -290,5 +321,16 @@ mod tests {
         assert_eq!(toml::from_str::<Config>(DEFAULT_TOML).unwrap().workspace.scrollback, 5000);
         let c: Config = toml::from_str("[workspace]\nscrollback = 0").unwrap();
         assert_eq!(c.workspace.scrollback, 0);
+    }
+
+    #[test]
+    fn theme_config_parsing() {
+        let c = parse("[theme]\npreset = \"tokyo-night\"\naccent = \"#ff00aa\"\nborder_focused = \"rounded\"").unwrap();
+        assert_eq!(c.theme().accent, ratatui::style::Color::Rgb(0xff, 0x00, 0xaa));
+        assert_eq!(c.theme().border_focused, ratatui::widgets::BorderType::Rounded);
+        assert!(parse("[theme]\npreset = \"unknown\"").is_err());
+        assert!(parse("[theme]\naccent = \"not-a-color\"").is_err());
+        assert!(parse("[theme]\nborder_popup = \"wavy\"").is_err());
+        assert!(parse("[theme]\ntypo = \"red\"").is_err());
     }
 }

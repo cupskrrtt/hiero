@@ -4,6 +4,7 @@ mod copy;
 mod keys;
 mod notify;
 mod paths;
+mod theme;
 mod widgets;
 mod workspace;
 mod ws_app;

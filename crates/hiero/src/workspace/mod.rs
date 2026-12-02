@@ -289,6 +289,10 @@ pub fn pane_status(p: &Pane, set: &TerminalSet) -> WsStatus {
     }
 }
 
+pub fn tab_status(t: &Tab, set: &TerminalSet) -> WsStatus {
+    t.layout.panes().into_iter().map(|p| pane_status(p, set)).max().unwrap_or(WsStatus::None)
+}
+
 pub fn workspace_status(w: &Workspace, set: &TerminalSet) -> WsStatus {
     w.panes().into_iter().map(|p| pane_status(p, set)).max().unwrap_or(WsStatus::None)
 }

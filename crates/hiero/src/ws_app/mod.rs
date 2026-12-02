@@ -294,6 +294,7 @@ enum Drag {
 /// screen, because a terminal nobody is attached to goes back to the core's
 /// own size (200x120), and what its program prints meanwhile is laid out for
 /// that size, not for the pane.
+#[derive(Default)]
 pub struct Slot {
     pub attempt: u64,
     /// Present once attached.
@@ -510,8 +511,23 @@ impl WsApp {
         self.doc.workspace(id).map(|(_, w)| workspace::workspace_status(w, &self.set)).unwrap_or(WsStatus::None)
     }
 
+    pub fn tab_status(&self, tab: &Tab) -> WsStatus {
+        workspace::tab_status(tab, &self.set)
+    }
+
+    pub fn pane_status(&self, id: &str) -> WsStatus {
+        self.doc.pane(id).map(|(_, _, p)| workspace::pane_status(p, &self.set)).unwrap_or(WsStatus::None)
+    }
+
     pub fn project_status(&self, id: &str) -> WsStatus {
         self.doc.project(id).map(|p| workspace::project_status(p, &self.set)).unwrap_or(WsStatus::None)
+    }
+
+    /// Names of the open workspace and its project, as `(project, workspace)`.
+    pub fn open_names(&self) -> Option<(&str, &str)> {
+        let id = self.open.as_deref()?;
+        let (p, w) = self.doc.workspace(id)?;
+        Some((p.name.as_str(), w.name.as_str()))
     }
 
     /// The first workspace that needs you, as (project, workspace) names.

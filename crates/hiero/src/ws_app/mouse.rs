@@ -21,9 +21,11 @@ impl WsApp {
             return rows.get(i).map_or(Hit::Nothing, |r| Hit::Sidebar(r.id().to_string()));
         }
         if inside(a.tabs) {
-            let Some((w, _)) = self.active() else { return Hit::Nothing };
+            if self.active().is_none() {
+                return Hit::Nothing;
+            }
             let at = x - a.tabs.x;
-            let i = ws_ui::tab_cells(w).iter().position(|&(from, width)| at >= from && at < from + width);
+            let i = ws_ui::tab_cells(self).iter().position(|&(from, width)| at >= from && at < from + width);
             return i.map_or(Hit::Nothing, Hit::Tab);
         }
         if !inside(self.panes_area) {

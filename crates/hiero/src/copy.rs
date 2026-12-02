@@ -160,6 +160,40 @@ impl Copy {
         Some((from, to.min(last)))
     }
 
+    /// The active search query: live prompt text while typing, else the last search.
+    pub fn active_query(&self) -> Option<&str> {
+        if let Some(p) = &self.prompt {
+            let q = p.input.value();
+            return (!q.is_empty()).then_some(q);
+        }
+        self.last.as_ref().map(|(q, _)| q.as_str()).filter(|q| !q.is_empty())
+    }
+
+    /// Inclusive column ranges `(from, to)` of search matches on view row `r`.
+    pub fn matches(&self, s: &vt100::Screen, r: u16) -> Vec<(u16, u16)> {
+        let Some(query) = self.active_query() else { return Vec::new() };
+        let id = self.top + usize::from(r);
+        let (text, at) = line(s, id);
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let Some(line_idx) = id.checked_sub(base(s)) else { return Vec::new() };
+        let max_col = cols(s).saturating_sub(1);
+        let qlen = query.len();
+        find_in(&text, query)
+            .into_iter()
+            .filter_map(|start| {
+                let end = start.checked_add(qlen)?.checked_sub(1)?;
+                let from = *at.get(start)?;
+                let mut to = *at.get(end)?;
+                if s.line_cell(line_idx, to).is_some_and(|c| c.is_wide()) {
+                    to = to.saturating_add(1).min(max_col);
+                }
+                Some((from, to))
+            })
+            .collect()
+    }
+
     /// Keep everything on lines that still exist, then show the view.
     pub fn apply(&mut self, s: &mut vt100::Screen) {
         let first = base(s);
@@ -687,5 +721,21 @@ mod tests {
         assert_eq!(unix_clipboard_cmd(true, false, |c| c == "xclip"), None);
         assert_eq!(unix_clipboard_cmd(false, false, all), None);
         assert_eq!(unix_clipboard_cmd(true, true, none), None);
+    }
+
+    #[test]
+    fn matches_reports_live_prompt_and_committed_search() {
+        let mut p = screen(4, 20, "Foo bar foo\r\nhello world\r\n");
+        let mut c = Copy::new("p".into(), (20, 4), 1, p.screen());
+        assert!(c.matches(p.screen(), 0).is_empty());
+
+        // Live while typing `/` prompt (smart-case matches Foo and foo).
+        keys(&mut c, &mut p, "/foo");
+        assert_eq!(c.matches(p.screen(), 0), vec![(0, 2), (8, 10)]);
+        assert!(c.matches(p.screen(), 1).is_empty());
+
+        // Committed search persists after Enter.
+        c.key(p.screen_mut(), KeyEvent::from(KeyCode::Enter));
+        assert_eq!(c.matches(p.screen(), 0), vec![(0, 2), (8, 10)]);
     }
 }

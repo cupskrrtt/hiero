@@ -1949,7 +1949,8 @@ fn hit_test_finds_sidebar_rows_tabs_panes_and_borders() {
     assert_eq!(a.hit_test(5, 2), Hit::Sidebar("w1".into()));
     assert_eq!(a.hit_test(5, 5), Hit::Sidebar("w3".into()));
     assert_eq!(a.hit_test(5, 6), Hit::Nothing, "below the last row");
-    assert_eq!(a.hit_test(0, 2), Hit::Nothing, "the sidebar's own border");
+    assert_eq!(a.hit_test(25, 2), Hit::Nothing, "the sidebar's right divider");
+    assert_eq!(a.hit_test(5, 0), Hit::Nothing, "the sidebar's header row");
     // Tabs: one blank, then " 1 shell " (name of the tab), then a blank.
     let name = a.active().unwrap().1.name.clone();
     let width = format!(" 1 {name} ").chars().count() as u16;
@@ -1987,7 +1988,9 @@ fn hit_test_finds_sidebar_rows_tabs_panes_and_borders() {
     pk(&mut a, 'b');
     assert_eq!(a.hit_test(5, 5), Hit::Pane { id: "n-w1".into(), cell: Some((4, 3)) });
     assert!(matches!(a.hit_test(0, 5), Hit::Pane { cell: None, .. }));
-    assert_eq!(a.hit_test(1, 0), Hit::Tab(0));
+    // Breadcrumb occupies the left of row 0; tabs start right after it.
+    assert_eq!(a.hit_test(1, 0), Hit::Nothing);
+    assert_eq!(a.hit_test(ws_ui::tab_cells(&a)[0].0, 0), Hit::Tab(0));
     let Hit::Border(b) = a.hit_test(49, 10) else { panic!() };
     assert_eq!(b.at, 50);
     pk(&mut a, 'b');
@@ -2060,7 +2063,7 @@ fn clicking_a_tab_switches_to_it() {
     let (mut a, _) = two_tabs();
     a.open_workspace("w1");
     attach_pending(&mut a);
-    let cells = ws_ui::tab_cells(a.active().unwrap().0);
+    let cells = ws_ui::tab_cells(&a);
     assert_eq!(cells.len(), 2);
     a.focus = Focus::Sidebar;
     let x = a.screen.x + a.sidebar_cols() + cells[1].0 + 1;
@@ -2072,6 +2075,16 @@ fn clicking_a_tab_switches_to_it() {
     // The tab that is already active: nothing to write.
     click(&mut a, x, 0);
     assert!(a.actions.iter().all(|x| !matches!(x, Action::Update(_))));
+
+    // With the sidebar hidden, the breadcrumb shifts tabs right; hit-testing stays aligned.
+    a.set_sidebar(None, true);
+    let cells_hidden = ws_ui::tab_cells(&a);
+    assert!(cells_hidden[0].0 > cells[0].0, "breadcrumb offsets tab positions when sidebar is hidden");
+    let x0 = a.screen.x + cells_hidden[0].0 + 1;
+    click(&mut a, x0, 0);
+    let ops = only_update_after(&mut a);
+    assert_eq!(ops, vec![WsOp::SetActiveTab { workspace: "w1".into(), index: 0 }]);
+    assert_eq!(a.active().unwrap().0.active_tab, 0);
 }
 
 #[test]

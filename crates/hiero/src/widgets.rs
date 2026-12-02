@@ -1,13 +1,14 @@
 //! Small pieces the workspace screen shares: a one-line text input, popups,
 //! and painting a terminal screen.
 
+use crate::theme::Theme;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::buffer::CellDiffOption;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::widgets::{Block, Borders, Clear, Padding, Paragraph};
 use std::num::NonZeroU16;
 
 #[derive(Debug, Clone, Default)]
@@ -173,25 +174,40 @@ impl PaneView {
 }
 
 
-/// A centered box of `w`×`h` cells, cleared.
-pub fn popup(f: &mut Frame, area: Rect, w: u16, h: u16, title: &str) -> Rect {
+/// Dim the cells behind a modal so the floating dialog stands out cleanly.
+pub fn dim_backdrop(f: &mut Frame, area: Rect) {
+    let buf = f.buffer_mut();
+    for y in area.y..area.y.saturating_add(area.height) {
+        for x in area.x..area.x.saturating_add(area.width) {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.modifier.remove(Modifier::BOLD);
+                cell.modifier.insert(Modifier::DIM);
+            }
+        }
+    }
+}
+
+/// A centered box of `w`×`h` cells, cleared, with dimmed backdrop and inner horizontal padding.
+pub fn popup(f: &mut Frame, area: Rect, w: u16, h: u16, title: &str, theme: &Theme) -> Rect {
+    dim_backdrop(f, area);
     let w = w.min(area.width.saturating_sub(2));
     let h = h.min(area.height.saturating_sub(2));
     let r = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
     f.render_widget(Clear, r);
     let block = Block::new()
         .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(Color::Cyan))
-        .title(Span::styled(format!(" {title} "), Style::new().bold()));
+        .border_type(theme.border_popup)
+        .border_style(Style::new().fg(theme.popup_border))
+        .padding(Padding::horizontal(1))
+        .title(Span::styled(format!(" {title} "), Style::new().fg(theme.popup_border).add_modifier(Modifier::BOLD)));
     let inner = block.inner(r);
     f.render_widget(block, r);
     inner
 }
 
 /// One text field; puts the cursor in it when focused.
-pub fn draw_input(f: &mut Frame, area: Rect, input: &TextInput, focused: bool) {
-    let style = if focused { Style::new().bg(Color::Rgb(40, 44, 52)) } else { Style::new().dim() };
+pub fn draw_input(f: &mut Frame, area: Rect, input: &TextInput, focused: bool, theme: &Theme) {
+    let style = theme.input_style(focused);
     let text = input.value();
     // Scroll horizontally so the cursor stays visible.
     let before: String = text.chars().take(input.cursor()).collect();
@@ -204,8 +220,8 @@ pub fn draw_input(f: &mut Frame, area: Rect, input: &TextInput, focused: bool) {
 }
 
 /// A text field of several lines; scrolls to keep the cursor in view.
-pub fn draw_multiline(f: &mut Frame, area: Rect, input: &TextInput, focused: bool) {
-    let style = if focused { Style::new().bg(Color::Rgb(40, 44, 52)) } else { Style::new().dim() };
+pub fn draw_multiline(f: &mut Frame, area: Rect, input: &TextInput, focused: bool, theme: &Theme) {
+    let style = theme.input_style(focused);
     let (line, col) = input.line_col();
     let before: String = input.value().lines().nth(line).unwrap_or("").chars().take(col).collect();
     let before_w = Span::raw(before.as_str()).width() as u16;
