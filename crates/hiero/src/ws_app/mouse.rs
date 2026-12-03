@@ -12,15 +12,12 @@ impl WsApp {
         let inside = |r: Rect| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
         let sb_rect = ws_ui::sidebar_rect(self.screen, self.disconnected.is_some(), self.sidebar_drawer_cols());
         if sb_rect.width > 0 && inside(sb_rect) {
-            let list = ws_ui::sidebar_inner(sb_rect);
+            let list = ws_ui::sidebar_list_rect(self, sb_rect);
             if !inside(list) {
                 return Hit::Nothing;
             }
             let entries = ws_ui::sidebar_entries(self);
-            let cursor = entries
-                .iter()
-                .position(|e| matches!(e, ws_ui::SidebarEntry::Row(r) if r.id() == self.sel))
-                .unwrap_or(0);
+            let cursor = ws_ui::sidebar_cursor(&entries, &self.sel);
             let i = ws_ui::sidebar_top(cursor, list.height as usize) + (y - list.y) as usize;
             return match entries.get(i) {
                 Some(ws_ui::SidebarEntry::Row(r)) => Hit::Sidebar(r.id().to_string()),
@@ -225,16 +222,15 @@ impl WsApp {
     /// without gets arrow keys, the sidebar moves its cursor.
     pub(super) fn wheel(&mut self, act: MouseAct, mods: KeyModifiers, x: u16, y: u16) -> Option<(String, Vec<u8>)> {
         let sb = ws_ui::sidebar_rect(self.screen, self.disconnected.is_some(), self.sidebar_drawer_cols());
-        let in_sidebar = sb.width > 0 && x >= sb.x && x < sb.x + sb.width && y >= sb.y && y < sb.y + sb.height;
-        match self.hit_test(x, y) {
-            _ if in_sidebar => {
-                match act {
-                    MouseAct::WheelUp => self.move_sel(-1),
-                    MouseAct::WheelDown => self.move_sel(1),
-                    _ => {}
-                }
-                None
+        if sb.width > 0 && x >= sb.x && x < sb.x + sb.width && y >= sb.y && y < sb.y + sb.height {
+            match act {
+                MouseAct::WheelUp => self.move_sel(-1),
+                MouseAct::WheelDown => self.move_sel(1),
+                _ => {}
             }
+            return None;
+        }
+        match self.hit_test(x, y) {
             Hit::Pane { id, cell: Some((cx, cy)) } => {
                 let by = match act {
                     MouseAct::WheelUp => -(WHEEL_LINES as isize),

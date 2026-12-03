@@ -185,9 +185,7 @@ fn workspace_ops_and_order() {
     ok(&mut d, WsOp::MoveWorkspace { id: s("w2"), dir: Move::Down });
     assert_eq!(order(&d), ["frontend", "runner", "backend"]);
     ok(&mut d, WsOp::RenameWorkspace { id: s("w2"), name: s(" api ") });
-    ok(&mut d, WsOp::SetFolder { id: s("w2"), folder: s("/srv") });
     assert_eq!(d.workspace("w2").unwrap().1.name, "api");
-    assert_eq!(d.workspace("w2").unwrap().1.folder, "/srv");
     ok(&mut d, WsOp::DeleteWorkspace { id: s("w3") });
     assert_eq!(order(&d), ["frontend", "api"]);
     assert!(d.pane("w3-p").is_none());
@@ -246,7 +244,6 @@ fn workspace_validation() {
     assert!(err(&mut d, WsOp::RenameWorkspace { id: s("zz"), name: s("a") }).contains("no workspace"));
     assert!(err(&mut d, WsOp::DeleteWorkspace { id: s("zz") }).contains("no workspace"));
     assert!(err(&mut d, WsOp::MoveWorkspace { id: s("zz"), dir: Move::Up }).contains("no workspace"));
-    assert!(err(&mut d, WsOp::SetFolder { id: s("zz"), folder: s("/") }).contains("no workspace"));
 }
 
 #[test]
@@ -1176,4 +1173,20 @@ fn pane_by_name_looks_through_all_tabs() {
     let w = &d.workspace("w1").unwrap().1;
     assert_eq!(w.pane_by_name("repl").map(|p| p.id.as_str()), Some("q"));
     assert!(w.pane_by_name("nope").is_none());
+}
+
+#[test]
+fn resize_pane_keeps_five_percent_floor_even_when_weights_exceed_100() {
+    let mut d = base();
+    ok(&mut d, WsOp::SplitPane { pane: s("w1-p"), dir: Dir::Horizontal, new_id: s("p2") });
+    let tab_id = d.workspace("w1").unwrap().1.tabs[0].id.clone();
+    // Simulate dragged weights whose sum is 400 (5% floor should be 20, not 5).
+    ok(&mut d, WsOp::SetSizes { tab: tab_id.clone(), path: vec![], sizes: vec![200, 200] });
+    for _ in 0..50 {
+        ok(&mut d, WsOp::ResizePane { tab: tab_id.clone(), pane: s("w1-p"), dir: Dir::Horizontal, delta: 20 });
+    }
+    let Layout::Split { sizes, .. } = &d.workspace("w1").unwrap().1.tabs[0].layout else {
+        panic!("expected split");
+    };
+    assert_eq!(sizes, &[380, 20], "donor must stop at 5% of sum (20), not 5");
 }

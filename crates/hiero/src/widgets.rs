@@ -34,9 +34,13 @@ impl TextInput {
 
     /// Where the cursor's line starts and ends, in chars.
     fn line_bounds(&self) -> (usize, usize) {
-        let chars: Vec<char> = self.text.chars().collect();
-        let start = chars[..self.cursor].iter().rposition(|&c| c == '\n').map_or(0, |i| i + 1);
-        let end = chars[self.cursor..].iter().position(|&c| c == '\n').map_or(chars.len(), |i| self.cursor + i);
+        let b = self.byte_at(self.cursor);
+        let start = self.text[..b]
+            .rfind('\n')
+            .map_or(0, |nl| self.text[..nl + 1].chars().count());
+        let end = self.text[b..]
+            .find('\n')
+            .map_or_else(|| self.text.chars().count(), |nl| self.cursor + self.text[b..b + nl].chars().count());
         (start, end)
     }
 
@@ -50,15 +54,26 @@ impl TextInput {
     fn move_line(&mut self, by: i32) {
         let (start, end) = self.line_bounds();
         let col = self.cursor - start;
-        let chars: Vec<char> = self.text.chars().collect();
         if by < 0 && start > 0 {
             let prev_end = start - 1;
-            let prev_start = chars[..prev_end].iter().rposition(|&c| c == '\n').map_or(0, |i| i + 1);
+            let prev_end_b = self.byte_at(prev_end);
+            let prev_start = self.text[..prev_end_b]
+                .rfind('\n')
+                .map_or(0, |nl| self.text[..nl + 1].chars().count());
             self.cursor = prev_start + col.min(prev_end - prev_start);
-        } else if by > 0 && end < chars.len() {
-            let next_start = end + 1;
-            let next_end = chars[next_start..].iter().position(|&c| c == '\n').map_or(chars.len(), |i| next_start + i);
-            self.cursor = next_start + col.min(next_end - next_start);
+        } else if by > 0 {
+            let end_b = self.byte_at(end);
+            if end_b < self.text.len() {
+                let next_start = end + 1;
+                let next_start_b = end_b + 1;
+                let next_len = self.text[next_start_b..]
+                    .find('\n')
+                    .map_or_else(
+                        || self.text[next_start_b..].chars().count(),
+                        |nl| self.text[next_start_b..next_start_b + nl].chars().count(),
+                    );
+                self.cursor = next_start + col.min(next_len);
+            }
         }
     }
 
@@ -90,29 +105,23 @@ impl TextInput {
     /// Edit on a key; false when the key isn't for the input.
     pub fn handle(&mut self, key: KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let len = self.text.chars().count();
-        let (line_start, line_end) = self.line_bounds();
         match key.code {
             KeyCode::Char('u') if ctrl => {
+                let (line_start, _) = self.line_bounds();
                 let (a, b) = (self.byte_at(line_start), self.byte_at(self.cursor));
                 self.text.replace_range(a..b, "");
                 self.cursor = line_start;
             }
             KeyCode::Char('w') if ctrl => {
-                let chars: Vec<char> = self.text.chars().collect();
-                let mut start = self.cursor;
-                while start > 0 && chars[start - 1] == ' ' {
-                    start -= 1;
-                }
-                while start > 0 && chars[start - 1] != ' ' {
-                    start -= 1;
-                }
-                let (a, b) = (self.byte_at(start), self.byte_at(self.cursor));
-                self.text.replace_range(a..b, "");
-                self.cursor = start;
+                let b = self.byte_at(self.cursor);
+                let before = &self.text[..b];
+                let trimmed = before.trim_end_matches(' ');
+                let word_start_b = trimmed.rfind(' ').map_or(0, |i| i + 1);
+                self.text.replace_range(word_start_b..b, "");
+                self.cursor = self.text[..word_start_b].chars().count();
             }
-            KeyCode::Char('a') if ctrl => self.cursor = line_start,
-            KeyCode::Char('e') if ctrl => self.cursor = line_end,
+            KeyCode::Char('a') if ctrl => self.cursor = self.line_bounds().0,
+            KeyCode::Char('e') if ctrl => self.cursor = self.line_bounds().1,
             KeyCode::Enter if self.multiline => {
                 let b = self.byte_at(self.cursor);
                 self.text.insert(b, '\n');
@@ -131,14 +140,14 @@ impl TextInput {
                 self.text.remove(b);
                 self.cursor -= 1;
             }
-            KeyCode::Delete if self.cursor < len => {
+            KeyCode::Delete if self.cursor < self.text.chars().count() => {
                 let b = self.byte_at(self.cursor);
                 self.text.remove(b);
             }
             KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
-            KeyCode::Right => self.cursor = (self.cursor + 1).min(len),
-            KeyCode::Home => self.cursor = line_start,
-            KeyCode::End => self.cursor = line_end,
+            KeyCode::Right => self.cursor = (self.cursor + 1).min(self.text.chars().count()),
+            KeyCode::Home => self.cursor = self.line_bounds().0,
+            KeyCode::End => self.cursor = self.line_bounds().1,
             KeyCode::Backspace | KeyCode::Delete => {}
             _ => return false,
         }
@@ -187,16 +196,23 @@ pub fn dim_backdrop(f: &mut Frame, area: Rect) {
     }
 }
 
+fn draw_placeholder(f: &mut Frame, area: Rect, text: &str, placeholder: &str, focused: bool, theme: &Theme) -> bool {
+    if !text.is_empty() || placeholder.is_empty() {
+        return false;
+    }
+    let ph_style = if focused { theme.muted_style().bg(theme.input_bg) } else { theme.muted_style() };
+    f.render_widget(Paragraph::new(placeholder).style(ph_style), area);
+    if focused {
+        f.set_cursor_position((area.x, area.y));
+    }
+    true
+}
+
 /// One text field; puts the cursor in it when focused.
 pub fn draw_input(f: &mut Frame, area: Rect, input: &TextInput, placeholder: &str, focused: bool, theme: &Theme) {
     let style = theme.input_style(focused);
     let text = input.value();
-    if text.is_empty() && !placeholder.is_empty() {
-        let ph_style = if focused { theme.muted_style().bg(theme.input_bg) } else { theme.muted_style() };
-        f.render_widget(Paragraph::new(placeholder).style(ph_style), area);
-        if focused {
-            f.set_cursor_position((area.x, area.y));
-        }
+    if draw_placeholder(f, area, text, placeholder, focused, theme) {
         return;
     }
     // Scroll horizontally so the cursor stays visible.
@@ -228,12 +244,7 @@ pub fn draw_input(f: &mut Frame, area: Rect, input: &TextInput, placeholder: &st
 /// A text field of several lines; scrolls to keep the cursor in view.
 pub fn draw_multiline(f: &mut Frame, area: Rect, input: &TextInput, placeholder: &str, focused: bool, theme: &Theme) {
     let style = theme.input_style(focused);
-    if input.value().is_empty() && !placeholder.is_empty() {
-        let ph_style = if focused { theme.muted_style().bg(theme.input_bg) } else { theme.muted_style() };
-        f.render_widget(Paragraph::new(placeholder).style(ph_style), area);
-        if focused {
-            f.set_cursor_position((area.x, area.y));
-        }
+    if draw_placeholder(f, area, input.value(), placeholder, focused, theme) {
         return;
     }
     let (line, col) = input.line_col();
@@ -362,17 +373,6 @@ fn vt_color(c: vt100::Color) -> Option<Color> {
         vt100::Color::Default => None,
         vt100::Color::Idx(i) => Some(Color::Indexed(i)),
         vt100::Color::Rgb(r, g, b) => Some(Color::Rgb(r, g, b)),
-    }
-}
-
-pub fn describe_close(reason: Option<&serde_json::Value>) -> String {
-    let Some(r) = reason else {
-        return "stream closed".into();
-    };
-    let why = r.get("reason").and_then(|v| v.as_str()).unwrap_or("closed");
-    match r.get("exit_code").and_then(|v| v.as_i64()) {
-        Some(code) => format!("{why} (code {code})"),
-        None => why.replace('_', " "),
     }
 }
 

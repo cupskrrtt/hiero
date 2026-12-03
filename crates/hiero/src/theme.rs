@@ -298,10 +298,6 @@ impl Theme {
         Style::new().bg(self.surface).fg(self.text)
     }
 
-    pub fn mode_normal(&self) -> Style {
-        Style::new().bg(self.surface).fg(self.accent).add_modifier(Modifier::BOLD)
-    }
-
     pub fn badge_warning(&self) -> Style {
         Style::new().bg(self.warning).fg(self.warning_fg).add_modifier(Modifier::BOLD)
     }
@@ -339,34 +335,34 @@ impl ThemeCfg {
     /// Resolve preset + any user overrides into a [`Theme`].
     pub fn resolve(&self) -> Result<Theme, String> {
         let mut t = Theme::preset(&self.preset)?;
-        apply_color(&mut t.accent, &self.accent, "accent")?;
-        apply_color(&mut t.accent_dim, &self.accent_dim, "accent_dim")?;
-        apply_color(&mut t.accent_fg, &self.accent_fg, "accent_fg")?;
-        apply_color(&mut t.border, &self.border, "border")?;
-        apply_color(&mut t.popup_border, &self.popup_border, "popup_border")?;
-        apply_color(&mut t.warning, &self.warning, "warning")?;
-        apply_color(&mut t.warning_fg, &self.warning_fg, "warning_fg")?;
-        apply_color(&mut t.error, &self.error, "error")?;
-        apply_color(&mut t.error_fg, &self.error_fg, "error_fg")?;
-        apply_color(&mut t.success, &self.success, "success")?;
+        apply(&mut t.accent, &self.accent, "accent", parse_color)?;
+        apply(&mut t.accent_dim, &self.accent_dim, "accent_dim", parse_color)?;
+        apply(&mut t.accent_fg, &self.accent_fg, "accent_fg", parse_color)?;
+        apply(&mut t.border, &self.border, "border", parse_color)?;
+        apply(&mut t.popup_border, &self.popup_border, "popup_border", parse_color)?;
+        apply(&mut t.warning, &self.warning, "warning", parse_color)?;
+        apply(&mut t.warning_fg, &self.warning_fg, "warning_fg", parse_color)?;
+        apply(&mut t.error, &self.error, "error", parse_color)?;
+        apply(&mut t.error_fg, &self.error_fg, "error_fg", parse_color)?;
+        apply(&mut t.success, &self.success, "success", parse_color)?;
         apply_opt_color(&mut t.muted, &self.muted, "muted")?;
-        apply_color(&mut t.input_bg, &self.input_bg, "input_bg")?;
-        apply_color(&mut t.selection_bg, &self.selection_bg, "selection_bg")?;
-        apply_color(&mut t.selection_fg, &self.selection_fg, "selection_fg")?;
+        apply(&mut t.input_bg, &self.input_bg, "input_bg", parse_color)?;
+        apply(&mut t.selection_bg, &self.selection_bg, "selection_bg", parse_color)?;
+        apply(&mut t.selection_fg, &self.selection_fg, "selection_fg", parse_color)?;
         apply_opt_color(&mut t.cursor_bg, &self.cursor_bg, "cursor_bg")?;
-        apply_color(&mut t.bar_bg, &self.bar_bg, "bar_bg")?;
-        apply_color(&mut t.surface, &self.surface, "surface")?;
-        apply_color(&mut t.text, &self.text, "text")?;
-        apply_border(&mut t.border_focused, &self.border_focused, "border_focused")?;
-        apply_border(&mut t.border_unfocused, &self.border_unfocused, "border_unfocused")?;
-        apply_border(&mut t.border_popup, &self.border_popup, "border_popup")?;
+        apply(&mut t.bar_bg, &self.bar_bg, "bar_bg", parse_color)?;
+        apply(&mut t.surface, &self.surface, "surface", parse_color)?;
+        apply(&mut t.text, &self.text, "text", parse_color)?;
+        apply(&mut t.border_focused, &self.border_focused, "border_focused", parse_border)?;
+        apply(&mut t.border_unfocused, &self.border_unfocused, "border_unfocused", parse_border)?;
+        apply(&mut t.border_popup, &self.border_popup, "border_popup", parse_border)?;
         Ok(t)
     }
 }
 
-fn apply_color(slot: &mut Color, raw: &Option<String>, field: &str) -> Result<(), String> {
+fn apply<T>(slot: &mut T, raw: &Option<String>, field: &str, parse: fn(&str) -> Result<T, String>) -> Result<(), String> {
     if let Some(s) = raw {
-        *slot = parse_color(s).map_err(|e| format!("{field}: {e}"))?;
+        *slot = parse(s).map_err(|e| format!("{field}: {e}"))?;
     }
     Ok(())
 }
@@ -379,13 +375,6 @@ fn apply_opt_color(slot: &mut Option<Color>, raw: &Option<String>, field: &str) 
         } else {
             *slot = Some(parse_color(trimmed).map_err(|e| format!("{field}: {e}"))?);
         }
-    }
-    Ok(())
-}
-
-fn apply_border(slot: &mut BorderType, raw: &Option<String>, field: &str) -> Result<(), String> {
-    if let Some(s) = raw {
-        *slot = parse_border(s).map_err(|e| format!("{field}: {e}"))?;
     }
     Ok(())
 }

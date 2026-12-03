@@ -111,6 +111,14 @@ local function broadcast(fn, ...)
   end
 end
 
+local function send(addr, fn, ...)
+  if addr then
+    notify(addr, fn, ...)
+  else
+    broadcast(fn, ...)
+  end
+end
+
 local function nilable(v)
   if v == nil then
     return vim.NIL
@@ -165,12 +173,7 @@ local function send_theme(addr)
   if not M.config.sync_theme then
     return
   end
-  local theme = capture_theme()
-  if addr then
-    notify(addr, "on_theme", theme)
-  else
-    broadcast("on_theme", theme)
-  end
+  send(addr, "on_theme", capture_theme())
 end
 
 local send_frame, send_watches, send_bps -- below
@@ -241,12 +244,7 @@ end
 --- the current frame and that frame's scopes.
 send_frame = function(session, body, addr)
   local cur = session.current_frame
-  local args = { frame_list(session), cur and cur.id or vim.NIL, scope_list(body) }
-  if addr then
-    notify(addr, "on_frame", unpack(args))
-  else
-    broadcast("on_frame", unpack(args))
-  end
+  send(addr, "on_frame", frame_list(session), cur and cur.id or vim.NIL, scope_list(body))
 end
 
 --- From a panel: make frame `id` of the stopped thread the current one (nvim jumps there).
@@ -255,7 +253,8 @@ function M._select_frame(_, id)
   if not s then
     return
   end
-  for _, f in ipairs(s.stopped_thread_id and s.threads[s.stopped_thread_id].frames or {}) do
+  local t = s.stopped_thread_id and s.threads[s.stopped_thread_id]
+  for _, f in ipairs(t and t.frames or {}) do
     if f.id == id then
       s:_frame_set(f)
       return
@@ -286,11 +285,7 @@ send_watches = function(addr)
   local s = require("dap").session()
   local results = {}
   local function done()
-    if addr then
-      notify(addr, "on_watches", results)
-    else
-      broadcast("on_watches", results)
-    end
+    send(addr, "on_watches", results)
   end
   local stopped = s and s.stopped_thread_id and s.current_frame
   for i, e in ipairs(watches) do
@@ -474,6 +469,9 @@ local function open_output(title, then_, keep)
     state.file = io.open(state.path, "w")
     if not state.file then
       vim.notify("hiero.dap: can't write " .. state.path, vim.log.levels.WARN)
+      if then_ then
+        then_(nil)
+      end
       return
     end
     write(("\27[2m── %s · %s ──\27[0m\n"):format(title or "debug", os.date("%H:%M:%S")))
@@ -503,9 +501,6 @@ end
 state.open = false
 state.saved = nil
 
---- Open the output pane and the panels. The tab's layout is saved first (once:
---- not when they are already open, e.g. the next session), so closing them
---- puts it back exactly.
 local close_all -- below
 
 --- Open the output pane and the panels. The tab's layout is saved first (once:
@@ -595,16 +590,20 @@ close_all = function(sync)
   -- Until the layout is back, nvim exiting (which ends the session and so
   -- starts this) must still finish it: see VimLeavePre.
   state.restoring = saved
+  local function clear_restoring()
+    state.restoring = nil
+  end
   hiero(close_args(), function()
     remove_log()
     if saved and saved ~= "" then
-      hiero({ "layout", "--restore", saved }, function()
-        state.restoring = nil
-      end)
+      hiero({ "layout", "--restore", saved }, clear_restoring, clear_restoring)
     else
-      state.restoring = nil
+      clear_restoring()
     end
-  end, remove_log)
+  end, function()
+    remove_log()
+    clear_restoring()
+  end)
 end
 
 --- A session this pane's nvim left behind (it died mid-session): close its

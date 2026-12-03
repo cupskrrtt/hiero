@@ -25,8 +25,6 @@ pub enum WsOp {
     /// A new workspace starts with one tab holding one shell pane.
     AddWorkspace { project: String, id: String, name: String, folder: String, tab_id: String, pane_id: String },
     RenameWorkspace { id: String, name: String },
-    #[allow(dead_code)] // the CLI has no way to change a folder yet
-    SetFolder { id: String, folder: String },
     DeleteWorkspace { id: String },
     /// Moves within its project.
     MoveWorkspace { id: String, dir: Move },
@@ -219,10 +217,6 @@ pub fn apply(doc: &mut WsDoc, op: &WsOp) -> Result<(), String> {
                 return Err(format!("project \"{}\" already has a workspace named \"{name}\"", p.name));
             }
             p.workspaces[wi].name = name;
-        }
-        WsOp::SetFolder { id, folder } => {
-            let (pi, wi) = ws_ix(doc, id)?;
-            doc.projects[pi].workspaces[wi].folder = folder.clone();
         }
         WsOp::DeleteWorkspace { id } => {
             let (pi, wi) = ws_ix(doc, id)?;
@@ -489,9 +483,9 @@ pub fn plan_split(doc: &WsDoc, target: &str, new_id: &str, r: &SplitRequest) -> 
     if let Some(n) = name {
         ops.push(WsOp::RenamePane { pane: new_id.to_string(), name: Some(n.to_string()) });
     }
+    let mut scratch = doc.clone();
+    apply(&mut scratch, &ops[0])?;
     if let Some(pct) = r.size {
-        let mut scratch = doc.clone();
-        apply(&mut scratch, &ops[0])?;
         let (_, t, _) = scratch.pane(new_id).ok_or("the split lost the new pane")?;
         if let Some((path, i, sizes)) = parent_split(&t.layout, new_id, &mut vec![]) {
             ops.push(WsOp::SetSizes { tab: t.id.clone(), path, sizes: share_for(&sizes, i, pct) });
@@ -500,8 +494,7 @@ pub fn plan_split(doc: &WsDoc, target: &str, new_id: &str, r: &SplitRequest) -> 
     if r.no_focus && !tab.focus.is_empty() {
         ops.push(WsOp::SetFocus { pane: tab.focus.clone() });
     }
-    let mut scratch = doc.clone();
-    ops.iter().try_for_each(|op| apply(&mut scratch, op))?;
+    ops[1..].iter().try_for_each(|op| apply(&mut scratch, op))?;
     Ok((ops, new_id.to_string(), None))
 }
 

@@ -146,27 +146,15 @@ pub fn encode_win32(key: KeyEvent) -> Option<Vec<u8>> {
 
     let (vk, uc): (u16, u32) = match key.code {
         KeyCode::Char(c) => {
-            if ctrl {
-                let uc = ctrl_byte(c).map(u32::from).unwrap_or(c as u32);
-                let vk = match c {
-                    '\x01'..='\x1a' => u16::from(b'A' + (c as u8 - 1)),
-                    'a'..='z' => u16::from(c.to_ascii_uppercase() as u8),
-                    'A'..='Z' => u16::from(c as u8),
-                    '0'..='9' => u16::from(c as u8),
-                    ' ' => 0x20,
-                    _ => 0,
-                };
-                (vk, uc)
-            } else {
-                let vk = match c {
-                    'a'..='z' => u16::from(c.to_ascii_uppercase() as u8),
-                    'A'..='Z' => u16::from(c as u8),
-                    '0'..='9' => u16::from(c as u8),
-                    ' ' => 0x20,
-                    _ => 0,
-                };
-                (vk, c as u32)
-            }
+            let vk = match c {
+                '\x01'..='\x1a' if ctrl => u16::from(b'A' + (c as u8 - 1)),
+                'a'..='z' => u16::from(c.to_ascii_uppercase() as u8),
+                'A'..='Z' | '0'..='9' => u16::from(c as u8),
+                ' ' => 0x20,
+                _ => 0,
+            };
+            let uc = if ctrl { ctrl_byte(c).map(u32::from).unwrap_or(c as u32) } else { c as u32 };
+            (vk, uc)
         }
         KeyCode::Backspace => (0x08, if ctrl { 0x7f } else { 0x08 }),
         KeyCode::Tab => (0x09, 0x09),
@@ -189,8 +177,7 @@ pub fn encode_win32(key: KeyEvent) -> Option<Vec<u8>> {
         KeyCode::F(n @ 1..=12) => (0x6F + u16::from(n), 0),
         _ => return None,
     };
-    // Emit KeyDown (Kd=1) followed by KeyUp (Kd=0) — ConPTY/libtermkey expects
-    // standard key press records (Kd=1; Kd=0 is ignored by apps that don't need it).
+    // Emit a KeyDown record (Kd=1); ConPTY/libtermkey only needs key presses.
     Some(format!("\x1b[{vk};0;{uc};1;{cs};1_").into_bytes())
 }
 

@@ -1,8 +1,9 @@
 //! Plain-mode JSON-RPC connection: one JSON message per line.
 
 use crate::endpoint;
-use crate::error::{Error, Result, WireError};
+use crate::error::{Error, Result, decode_rpc_response};
 use crate::events::{Notification, Subscription};
+use crate::transport::Writer;
 use crate::types::*;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -14,7 +15,6 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use tokio::sync::{mpsc, oneshot};
 
 type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<Result<Value>>>>>>;
-type Writer = Box<dyn AsyncWrite + Send + Unpin>;
 
 /// A connection to a herdr-core. Cheap to clone; calls may run concurrently.
 #[derive(Clone)]
@@ -54,12 +54,7 @@ impl Client {
         path: &Path,
         notifications: bool,
     ) -> Result<(Self, Option<mpsc::UnboundedReceiver<Notification>>)> {
-        let (r, w) = crate::transport::connect(path)
-            .await
-            .map_err(|source| Error::Connect {
-                path: path.display().to_string(),
-                source,
-            })?;
+        let (r, w) = crate::transport::connect(path).await?;
         Ok(Self::from_parts(r, w, notifications))
     }
 
@@ -278,14 +273,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
 
         // A response has an id; a notification has a method and no id.
         if let Some(id) = msg.get("id").and_then(Value::as_u64) {
-            // Take the parts out of the message instead of copying them (documents and screens can be big).
-            let result = match msg.as_object_mut().and_then(|m| m.remove("error")) {
-                Some(err) => match serde_json::from_value::<WireError>(err) {
-                    Ok(w) => Err(Error::Rpc(w.into())),
-                    Err(e) => Err(Error::Json(e)),
-                },
-                None => Ok(msg.as_object_mut().and_then(|m| m.remove("result")).unwrap_or(Value::Null)),
-            };
+            let result = decode_rpc_response(&mut msg);
             let tx = pending.lock().unwrap().as_mut().and_then(|m| m.remove(&id));
             match tx {
                 Some(tx) => {

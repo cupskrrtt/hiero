@@ -64,13 +64,14 @@ fn shift_weight(sizes: &mut [u16], i: usize, delta: i32) {
     }
     let donor = if i + 1 < sizes.len() { i + 1 } else { i - 1 };
     let mut w: Vec<i32> = sizes.iter().map(|&s| s.max(1) as i32).collect();
-    let sum: i32 = w.iter().sum();
+    let mut sum: i32 = w.iter().sum();
     if sum < 100 {
         let k = (100 + sum - 1) / sum;
         w.iter_mut().for_each(|x| *x *= k);
+        sum *= k;
     }
-    // Stop at about 5% so a pane never shrinks away to no cells.
-    let floor = 5;
+    // Stop at MIN_SHARE percent so a pane never shrinks away to no cells.
+    let floor = ((sum as u32 * MIN_SHARE).div_ceil(100) as i32).max(1);
     let d = if delta > 0 { delta.min((w[donor] - floor).max(0)) } else { -(-delta).min((w[i] - floor).max(0)) };
     if d == 0 {
         return;
@@ -187,16 +188,30 @@ pub fn borders(layout: &Layout, area: Rect) -> Vec<Border> {
     out
 }
 
-fn place_borders(l: &Layout, area: Rect, path: &mut Vec<usize>, out: &mut Vec<Border>) {
-    let Layout::Split { dir, children, sizes } = l else { return };
-    let horizontal = *dir == Dir::Horizontal;
+fn child_rects(dir: Dir, area: Rect, sizes: &[u16], n: usize) -> Vec<Rect> {
+    let horizontal = dir == Dir::Horizontal;
     let total = if horizontal { area.width } else { area.height };
     let mut at = if horizontal { area.x } else { area.y };
-    let lens = share(total, sizes, children.len());
-    for (i, (c, len)) in children.iter().zip(&lens).enumerate() {
-        let r = if horizontal { Rect::new(at, area.y, *len, area.height) } else { Rect::new(area.x, at, area.width, *len) };
-        at += len;
+    share(total, sizes, n)
+        .into_iter()
+        .map(|len| {
+            let r = if horizontal {
+                Rect::new(at, area.y, len, area.height)
+            } else {
+                Rect::new(area.x, at, area.width, len)
+            };
+            at += len;
+            r
+        })
+        .collect()
+}
+
+fn place_borders(l: &Layout, area: Rect, path: &mut Vec<usize>, out: &mut Vec<Border>) {
+    let Layout::Split { dir, children, sizes } = l else { return };
+    let rects = child_rects(*dir, area, sizes, children.len());
+    for (i, (c, r)) in children.iter().zip(rects).enumerate() {
         if i + 1 < children.len() {
+            let at = if *dir == Dir::Horizontal { r.x + r.width } else { r.y + r.height };
             out.push(Border { path: path.clone(), index: i, dir: *dir, area, at });
         }
         path.push(i);
@@ -239,16 +254,7 @@ fn place(l: &Layout, area: Rect, out: &mut Vec<(String, Rect)>) {
     match l {
         Layout::Pane(p) => out.push((p.id.clone(), area)),
         Layout::Split { dir, children, sizes } => {
-            let horizontal = *dir == Dir::Horizontal;
-            let total = if horizontal { area.width } else { area.height };
-            let mut at = if horizontal { area.x } else { area.y };
-            for (c, len) in children.iter().zip(share(total, sizes, children.len())) {
-                let r = if horizontal {
-                    Rect::new(at, area.y, len, area.height)
-                } else {
-                    Rect::new(area.x, at, area.width, len)
-                };
-                at += len;
+            for (c, r) in children.iter().zip(child_rects(*dir, area, sizes, children.len())) {
                 place(c, r, out);
             }
         }

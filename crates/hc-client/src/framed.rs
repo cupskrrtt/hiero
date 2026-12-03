@@ -4,7 +4,7 @@
 //! carries JSON-RPC; other channels carry a terminal's raw bytes.
 
 use crate::endpoint;
-use crate::error::{Error, Result, WireError};
+use crate::error::{Error, Result, decode_rpc_response};
 use crate::transport::{self, Reader, Writer};
 use crate::types::Terminal;
 use serde::{Deserialize, Serialize};
@@ -16,11 +16,11 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
-pub const DATA: u8 = 0;
-pub const CREDIT: u8 = 1;
-pub const CLOSE: u8 = 2;
-pub const RESIZE: u8 = 3;
-pub const FOCUS: u8 = 4;
+const DATA: u8 = 0;
+const CREDIT: u8 = 1;
+const CLOSE: u8 = 2;
+const RESIZE: u8 = 3;
+const FOCUS: u8 = 4;
 
 const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
 
@@ -64,7 +64,8 @@ impl AttachParams {
     }
 }
 
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
+/// `None` once `read_loop` has exited so late calls fail instead of hanging.
+type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<Result<Value>>>>>>;
 
 #[derive(Default)]
 struct Routes {
@@ -97,12 +98,7 @@ impl Drop for Conn {
 
 impl Conn {
     async fn open(path: &Path) -> Result<Arc<Conn>> {
-        let (r, mut w) = transport::connect(path)
-            .await
-            .map_err(|source| Error::Connect {
-                path: path.display().to_string(),
-                source,
-            })?;
+        let (r, mut w) = transport::connect(path).await?;
         let mut r = BufReader::new(r);
 
         // Plain-mode hello asking to switch; its reply is the last plain line.
@@ -114,16 +110,14 @@ impl Conn {
         if r.read_line(&mut reply).await? == 0 {
             return Err(Error::Disconnected);
         }
-        let reply: Value = serde_json::from_str(&reply)?;
-        if let Some(err) = reply.get("error") {
-            let w: WireError = serde_json::from_value(err.clone())?;
-            return Err(Error::Rpc(w.into()));
-        }
-        if reply.pointer("/result/framed") != Some(&Value::Bool(true)) {
+        let mut reply: Value = serde_json::from_str(&reply)?;
+        let result = decode_rpc_response(&mut reply)?;
+        if result.get("framed") != Some(&Value::Bool(true)) {
             return Err(Error::Protocol("core did not switch to framed mode".into()));
         }
 
-        let (pending, routes): (Pending, Arc<Mutex<Routes>>) = Default::default();
+        let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
+        let routes: Arc<Mutex<Routes>> = Arc::default();
         let reader = tokio::spawn(read_loop(r, pending.clone(), routes.clone()));
         Ok(Arc::new(Conn {
             writer: tokio::sync::Mutex::new(w),
@@ -149,10 +143,16 @@ impl Conn {
     async fn call(&self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, tx);
+        {
+            let mut guard = self.pending.lock().unwrap();
+            let map = guard.as_mut().ok_or(Error::Disconnected)?;
+            map.insert(id, tx);
+        }
         let msg = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
         if let Err(e) = self.frame(0, DATA, &msg).await {
-            self.pending.lock().unwrap().remove(&id);
+            if let Some(map) = self.pending.lock().unwrap().as_mut() {
+                map.remove(&id);
+            }
             return Err(e);
         }
         rx.await.map_err(|_| Error::Disconnected)?
@@ -203,15 +203,8 @@ async fn read_loop(mut r: BufReader<Reader>, pending: Pending, routes: Arc<Mutex
                 continue;
             };
             if let Some(id) = msg.get("id").and_then(Value::as_u64) {
-                // Take the parts out instead of copying them.
-                let result = match msg.as_object_mut().and_then(|m| m.remove("error")) {
-                    Some(err) => match serde_json::from_value::<WireError>(err) {
-                        Ok(w) => Err(Error::Rpc(w.into())),
-                        Err(e) => Err(Error::Json(e)),
-                    },
-                    None => Ok(msg.as_object_mut().and_then(|m| m.remove("result")).unwrap_or(Value::Null)),
-                };
-                if let Some(tx) = pending.lock().unwrap().remove(&id) {
+                let result = decode_rpc_response(&mut msg);
+                if let Some(tx) = pending.lock().unwrap().as_mut().and_then(|m| m.remove(&id)) {
                     let _ = tx.send(result);
                 }
             }
@@ -247,8 +240,10 @@ async fn read_loop(mut r: BufReader<Reader>, pending: Pending, routes: Arc<Mutex
     for (_, tx) in routes.streams.drain() {
         let _ = tx.send(StreamMsg::Closed(None));
     }
-    for (_, tx) in pending.lock().unwrap().drain() {
-        let _ = tx.send(Err(Error::Disconnected));
+    if let Some(map) = pending.lock().unwrap().take() {
+        for (_, tx) in map {
+            let _ = tx.send(Err(Error::Disconnected));
+        }
     }
 }
 
@@ -380,5 +375,34 @@ mod tests {
         let early = &routes.early[&5];
         assert_eq!(early.len(), 2, "only what came before the close is kept: {early:?}");
         assert!(matches!(early[1], StreamMsg::Closed(_)));
+    }
+
+    #[tokio::test]
+    async fn call_after_disconnect_returns_disconnected() {
+        let (ours, theirs) = tokio::io::duplex(1024);
+        let (r, w) = tokio::io::split(ours);
+        let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
+        let routes: Arc<Mutex<Routes>> = Arc::default();
+        let reader = tokio::spawn(read_loop(
+            BufReader::new(Box::new(r) as Reader),
+            pending.clone(),
+            routes.clone(),
+        ));
+        let conn = Conn {
+            writer: tokio::sync::Mutex::new(Box::new(w)),
+            pending,
+            routes,
+            next_id: AtomicU64::new(1),
+            reader,
+        };
+        drop(theirs);
+        tokio::task::yield_now().await;
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            conn.call("ping", json!({})),
+        )
+        .await
+        .expect("must not hang");
+        assert!(matches!(res, Err(Error::Disconnected)));
     }
 }

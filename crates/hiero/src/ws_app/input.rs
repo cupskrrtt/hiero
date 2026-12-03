@@ -208,32 +208,6 @@ impl WsApp {
         self.actions.push(Action::Update(ops));
     }
 
-    pub(super) fn command_form(&mut self) {
-        let Some(workspace) = self.need_workspace() else { return };
-        self.dialog = Some(Dialog::Form(Form {
-            kind: FormKind::NewTab { workspace },
-            title: "new tab: command (empty = shell)".into(),
-            fields: vec![Self::field_hint("command", "e.g. nvim . or claude --continue", "")],
-            focus: 0,
-            error: None,
-        }));
-    }
-
-    pub(super) fn split_form(&mut self, dir: Dir) {
-        if self.need_workspace().is_none() {
-            return;
-        }
-        let Some(pane) = self.focused_pane() else { return };
-        let side = if dir == Dir::Horizontal { "side by side" } else { "stacked" };
-        self.dialog = Some(Dialog::Form(Form {
-            kind: FormKind::NewSplit { pane, dir },
-            title: format!("split {side}: command (empty = shell)"),
-            fields: vec![Self::field_hint("command", "e.g. nvim . or claude --continue", "")],
-            focus: 0,
-            error: None,
-        }));
-    }
-
     pub(super) fn move_focus(&mut self, nav: Nav) {
         let Some((_, tab)) = self.active() else { return };
         let Some(from) = self.focused_pane() else { return };
@@ -299,9 +273,7 @@ impl WsApp {
             .map(|i| (i + 1) % list.len())
             .unwrap_or(0);
         let (ws_id, tab_idx) = &list[next];
-        self.sel = ws_id.clone();
-        self.open_workspace(ws_id);
-        self.focus = Focus::Workspace;
+        self.select_and_open(ws_id);
         if let Some(idx) = *tab_idx
             && self.doc.workspace(ws_id).is_some_and(|(_, w)| w.active_tab != idx)
         {
@@ -311,83 +283,20 @@ impl WsApp {
 
     /// Jump directly to a specific workspace, tab, and pane (used by the Agent Inbox).
     pub(super) fn jump_to_pane(&mut self, ws_id: &str, tab_idx: usize, pane_id: &str) {
-        self.sel = ws_id.to_string();
-        self.open_workspace(ws_id);
-        self.focus = Focus::Workspace;
+        self.select_and_open(ws_id);
         self.zoom = None;
         let mut ops = Vec::new();
         if self.doc.workspace(ws_id).is_some_and(|(_, w)| w.active_tab != tab_idx) {
             ops.push(WsOp::SetActiveTab { workspace: ws_id.to_string(), index: tab_idx });
         }
         ops.push(WsOp::SetFocus { pane: pane_id.to_string() });
-        if !ops.is_empty() {
-            for op in &ops {
-                let _ = workspace::apply(&mut self.doc, op);
-            }
-            self.actions.push(Action::Update(ops));
-        }
-    }
-
-    pub(super) fn rename_pane_form(&mut self) {
-        let Some(pane) = self.focused_pane() else {
-            self.flash_error("open a workspace first");
-            return;
-        };
-        let name = self.doc.pane(&pane).and_then(|(_, _, p)| p.name.clone()).unwrap_or_default();
-        self.dialog = Some(Dialog::Form(Form {
-            kind: FormKind::RenamePane { pane },
-            title: "rename pane (empty: show what it runs)".into(),
-            fields: vec![Self::field("name", name)],
-            focus: 0,
-            error: None,
-        }));
-    }
-
-    pub(super) fn rename_tab_form(&mut self) {
-        let Some((_, t)) = self.active() else {
-            self.flash_error("open a workspace first");
-            return;
-        };
-        let (id, name) = (t.id.clone(), t.name.clone());
-        self.dialog = Some(Dialog::Form(Form {
-            kind: FormKind::RenameTab { id },
-            title: "rename tab".into(),
-            fields: vec![Self::field("name", name)],
-            focus: 0,
-            error: None,
-        }));
+        self.edit_all(ops);
     }
 
     /// Check an op against a copy of the document, so a refusal is shown at once.
     pub(super) fn check(&self, ops: &[WsOp]) -> Result<(), String> {
         let mut scratch = self.doc.clone();
         ops.iter().try_for_each(|op| workspace::apply(&mut scratch, op))
-    }
-
-    pub(super) fn close_pane_confirm(&mut self) {
-        if self.need_workspace().is_none() {
-            return;
-        }
-        let Some(pane) = self.focused_pane() else { return };
-        if let Err(e) = self.check(&[WsOp::ClosePane { pane: pane.clone() }]) {
-            return self.flash_error(&e);
-        }
-        let what = self.doc.pane(&pane).and_then(|(_, _, p)| p.command.clone()).unwrap_or_else(|| "the shell".into());
-        let message = format!("Close this pane? Its program ({what}) will end.");
-        self.dialog = Some(Dialog::Confirm { kind: ConfirmKind::ClosePane(pane), message });
-    }
-
-    pub(super) fn close_tab_confirm(&mut self) {
-        let Some((_, t)) = self.active() else {
-            self.flash_error("open a workspace first");
-            return;
-        };
-        let (id, name, n) = (t.id.clone(), t.name.clone(), t.layout.panes().len());
-        if let Err(e) = self.check(&[WsOp::CloseTab { id: id.clone() }]) {
-            return self.flash_error(&e);
-        }
-        let message = format!("Close tab \"{name}\" and its {n} pane(s)? Their programs will end.");
-        self.dialog = Some(Dialog::Confirm { kind: ConfirmKind::CloseTab(id), message });
     }
 
     pub(super) fn sidebar_key(&mut self, k: KeyEvent) {

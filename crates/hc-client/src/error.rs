@@ -121,6 +121,20 @@ impl From<WireError> for RpcError {
     }
 }
 
+/// Take `error` or `result` out of a JSON-RPC response without cloning large payloads.
+pub(crate) fn decode_rpc_response(msg: &mut serde_json::Value) -> Result<serde_json::Value> {
+    match msg.as_object_mut().and_then(|m| m.remove("error")) {
+        Some(err) => {
+            let w: WireError = serde_json::from_value(err)?;
+            Err(Error::Rpc(w.into()))
+        }
+        None => Ok(msg
+            .as_object_mut()
+            .and_then(|m| m.remove("result"))
+            .unwrap_or(serde_json::Value::Null)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

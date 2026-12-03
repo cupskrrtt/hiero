@@ -258,36 +258,6 @@ pub struct Form {
     pub error: Option<String>,
 }
 
-/// One agent row in the global Agent Inbox (`ctrl+b i`).
-#[derive(Debug, Clone)]
-pub struct InboxEntry {
-    pub addr: String,
-    /// `Some((ws_id, tab_idx, pane_id))` when this terminal belongs to a Hiero pane.
-    pub location: Option<(String, usize, String)>,
-    pub project_name: String,
-    pub workspace_name: String,
-    pub pane_label: String,
-    pub state: AgentState,
-    pub status: Option<Status>,
-    pub status_ms: Option<u64>,
-    pub turn: u64,
-}
-
-/// State of the global Agent Inbox modal (`ctrl+b i`).
-pub struct InboxState {
-    pub cursor: usize,
-    /// When true, include live terminals that haven't reported a status or live outside Hiero.
-    pub show_all: bool,
-    /// Address whose preview was last requested.
-    pub preview_addr: Option<String>,
-    /// `None` while loading, `Some(Ok(text))` or `Some(Err(err))` once fetched.
-    pub preview: Option<Result<String, String>>,
-    /// Inline quick-reply input (`Some` while typing a reply).
-    pub reply: Option<TextInput>,
-    /// Transient inline feedback `(message, is_error)` inside the modal.
-    pub note: Option<(String, bool)>,
-}
-
 pub enum Dialog {
     /// The help text, scrolled by this many lines.
     Help(usize),
@@ -621,134 +591,6 @@ impl WsApp {
         Some((p, w, detail, extra))
     }
 
-    /// Build the priority-sorted list of agents for the global Agent Inbox.
-    ///
-    /// By default (`include_all == false`) lists every live terminal that has reported
-    /// an agent status (OSC 7501). When `include_all == true`, also includes all other
-    /// live terminals (both managed shells and unmanaged/child `herdr-core` terminals).
-    pub fn inbox_entries(&self, include_all: bool) -> Vec<InboxEntry> {
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut out: Vec<InboxEntry> = Vec::new();
-
-        for p in &self.doc.projects {
-            for w in &p.workspaces {
-                for (tab_idx, tab) in w.tabs.iter().enumerate() {
-                    for pane in tab.all_panes() {
-                        let Some(addr) = self
-                            .slots
-                            .get(&pane.id)
-                            .and_then(|s| s.view.as_ref())
-                            .map(|v| v.addr.as_str())
-                            .or(pane.terminal.as_deref())
-                        else {
-                            continue;
-                        };
-                        let Some(t) = self.set.terminals.get(addr).filter(|t| t.is_live()) else {
-                            continue;
-                        };
-                        seen.insert(addr.to_string());
-                        if !include_all && t.status.is_none() {
-                            continue;
-                        }
-                        let pane_label = pane
-                            .name
-                            .as_deref()
-                            .or(pane.command.as_deref())
-                            .unwrap_or("shell")
-                            .to_string();
-                        out.push(InboxEntry {
-                            addr: addr.to_string(),
-                            location: Some((w.id.clone(), tab_idx, pane.id.clone())),
-                            project_name: p.name.clone(),
-                            workspace_name: w.name.clone(),
-                            pane_label,
-                            state: t.agent_state(),
-                            status: t.status.clone(),
-                            status_ms: t.status_ms,
-                            turn: t.turn,
-                        });
-                    }
-                }
-            }
-        }
-
-        // Unmanaged / child live terminals in herdr-core (e.g. spawned via `hc run` or sub-agents).
-        for (addr, t) in &self.set.terminals {
-            if !t.is_live() || seen.contains(addr) || self.self_addr.as_deref() == Some(addr.as_str()) {
-                continue;
-            }
-            if !include_all && t.status.is_none() {
-                continue;
-            }
-            let pane_label = t
-                .name
-                .clone()
-                .filter(|s| !s.is_empty())
-                .or_else(|| t.argv.first().cloned())
-                .unwrap_or_else(|| "terminal".into());
-            let ws_name = t
-                .parent
-                .as_deref()
-                .map(|p| format!("child of {p}"))
-                .unwrap_or_else(|| "unmanaged".into());
-            out.push(InboxEntry {
-                addr: addr.clone(),
-                location: None,
-                project_name: "herdr-core".into(),
-                workspace_name: ws_name,
-                pane_label,
-                state: t.agent_state(),
-                status: t.status.clone(),
-                status_ms: t.status_ms,
-                turn: t.turn,
-            });
-        }
-
-        out.sort_by(|a, b| {
-            a.state
-                .cmp(&b.state)
-                .then_with(|| b.status_ms.unwrap_or(0).cmp(&a.status_ms.unwrap_or(0)))
-                .then_with(|| a.project_name.cmp(&b.project_name))
-                .then_with(|| a.workspace_name.cmp(&b.workspace_name))
-                .then_with(|| a.addr.cmp(&b.addr))
-        });
-        out
-    }
-
-    /// Receive a terminal preview fetch result for the Agent Inbox.
-    pub fn on_preview(&mut self, addr: &str, result: Result<String, String>) {
-        if let Some(Dialog::Inbox(inbox)) = &mut self.dialog
-            && inbox.preview_addr.as_deref() == Some(addr)
-        {
-            inbox.preview = Some(result);
-        }
-    }
-
-    /// Receive the result of an inline Agent Inbox action (reply / keys / interrupt).
-    pub fn on_agent_action(&mut self, addr: &str, what: &str, result: Result<(), String>) {
-        match result {
-            Ok(()) => {
-                let msg = format!("{what} → {addr}");
-                if let Some(Dialog::Inbox(inbox)) = &mut self.dialog {
-                    inbox.note = Some((msg, false));
-                    if inbox.preview_addr.as_deref() == Some(addr) {
-                        self.actions.push(Action::ReadPreview { addr: addr.to_string(), lines: 24 });
-                    }
-                } else {
-                    self.flash_info(&msg);
-                }
-            }
-            Err(e) => {
-                let msg = format!("{what} failed ({addr}): {e}");
-                if let Some(Dialog::Inbox(inbox)) = &mut self.dialog {
-                    inbox.note = Some((msg, true));
-                } else {
-                    self.flash_error(&msg);
-                }
-            }
-        }
-    }
-
     pub fn project_status(&self, id: &str) -> WsStatus {
         self.doc.project(id).map(|p| workspace::project_status(p, &self.set)).unwrap_or(WsStatus::None)
     }
@@ -768,15 +610,7 @@ impl WsApp {
 
     /// First workspace needing attention, plus how many additional workspaces also need it.
     pub fn attention_summary(&self) -> Option<(String, String, usize)> {
-        let mut iter = self.doc.projects.iter().flat_map(|p| {
-            p.workspaces
-                .iter()
-                .filter(|w| workspace::workspace_status(w, &self.set) == WsStatus::Attention)
-                .map(move |w| (p.name.clone(), w.name.clone()))
-        });
-        let (p, w) = iter.next()?;
-        let extra = iter.count();
-        Some((p, w, extra))
+        self.attention_detail().map(|(p, w, _, extra)| (p, w, extra))
     }
 
     /// Counts of `(working, attention, done)` workspaces across all projects.
@@ -921,22 +755,15 @@ impl WsApp {
         if let Some(id) = self.pending_sel.take_if(|id| self.doc.project(id).is_some()) {
             self.sel = id;
         }
-        self.fix_sel();
         if !self.loaded {
             self.loaded = true;
             match self.restore.take().filter(|id| self.doc.workspace(id).is_some()) {
-                Some(id) => {
-                    self.sel = id.clone();
-                    self.focus = Focus::Workspace;
-                    self.open_workspace(&id);
-                }
+                Some(id) => self.select_and_open(&id),
                 None => self.focus = if self.sidebar_hidden { Focus::Workspace } else { Focus::Sidebar },
             }
         }
         if let Some(id) = self.pending_open.take_if(|id| self.doc.workspace(id).is_some()) {
-            self.sel = id.clone();
-            self.focus = Focus::Workspace;
-            self.open_workspace(&id);
+            self.select_and_open(&id);
         }
         self.offer_restart();
         // The open workspace was deleted (here or from the CLI).
@@ -947,6 +774,12 @@ impl WsApp {
         }
         self.fix_sel();
         self.sync();
+    }
+
+    pub(super) fn select_and_open(&mut self, id: &str) {
+        self.sel = id.to_string();
+        self.focus = Focus::Workspace;
+        self.open_workspace(id);
     }
 
 
@@ -1016,6 +849,8 @@ pub fn format_elapsed(since_ms: Option<u64>, now_ms: u64) -> Option<String> {
 
 mod dialogs;
 pub use dialogs::is_existing_dir;
+mod inbox;
+pub use inbox::{InboxEntry, InboxState};
 mod input;
 mod mouse;
 mod panes;

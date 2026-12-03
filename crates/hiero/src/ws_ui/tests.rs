@@ -1,0 +1,338 @@
+use super::pane::short_dir;
+use super::*;
+use crate::config::Prefix;
+use crate::workspace::{Layout, Pane, Project, Tab, Workspace, WsDoc};
+use crate::ws_app::{ConfirmKind, Field, Form, FormKind, Hit};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::style::Modifier;
+
+fn sample_app() -> WsApp {
+    let mut app = WsApp::new(Prefix::Ctrl('b'), None);
+    let doc = WsDoc {
+        projects: vec![Project {
+            id: "p1".into(),
+            name: "shosha".into(),
+            root: "/tmp".into(),
+            collapsed: false,
+            env: Default::default(),
+            workspaces: vec![Workspace {
+                id: "w1".into(),
+                name: "frontend".into(),
+                folder: "/tmp".into(),
+                active_tab: 0,
+                tabs: vec![
+                    Tab {
+                        id: "t1".into(),
+                        name: "editor".into(),
+                        layout: Layout::Pane(Pane {
+                            id: "pn1".into(),
+                            name: Some("nvim".into()),
+                            command: None,
+                            terminal: None,
+                            cwd: None,
+                        }),
+                        focus: "pn1".into(),
+                        hidden: Vec::new(),
+                        hidden_by: None,
+                    },
+                    Tab {
+                        id: "t2".into(),
+                        name: "shell".into(),
+                        layout: Layout::Pane(Pane {
+                            id: "pn2".into(),
+                            name: None,
+                            command: None,
+                            terminal: None,
+                            cwd: None,
+                        }),
+                        focus: "pn2".into(),
+                        hidden: Vec::new(),
+                        hidden_by: None,
+                    },
+                ],
+            }],
+        }],
+        extra: Default::default(),
+    };
+    app.on_doc(doc);
+    app.open = Some("w1".into());
+    app.set_screen(Rect::new(0, 0, 100, 30));
+    app
+}
+
+fn render_lines(app: &WsApp, theme: &Theme) -> Vec<String> {
+    let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    term.draw(|f| draw(f, app, theme)).unwrap();
+    let buf = term.backend().buffer();
+    (0..30)
+        .map(|y| (0..100).map(|x| buf[(x, y)].symbol()).collect::<String>())
+        .collect()
+}
+
+#[test]
+fn renders_minimal_sidebar_breadcrumb_and_prefix_sheet() {
+    let mut app = sample_app();
+    let theme = Theme::default();
+
+    // Sidebar focused: HIERO header + full rounded pane border + SIDEBAR badge.
+    let lines = render_lines(&app, &theme);
+    assert!(lines[0].contains("HIERO"));
+    assert!(lines[0].contains("1 editor"));
+    assert!(lines[1].contains('╭'), "workspace pane always has a clear rounded border");
+    assert!(lines[29].contains("SIDEBAR"));
+
+    // Workspace focused: zero-chrome bottom bar (no NORMAL bar on row 29).
+    app.focus = Focus::Workspace;
+    let lines = render_lines(&app, &theme);
+    assert!(!lines[29].contains("NORMAL") && !lines[29].contains("SIDEBAR"));
+
+    // Rail mode: compact 4-col rail shows project initial + breadcrumb in top bar.
+    app.sidebar_rail = true;
+    app.set_screen(Rect::new(0, 0, 100, 30));
+    let lines = render_lines(&app, &theme);
+    assert!(lines[0].contains("shosha › frontend"), "rail mode shows breadcrumb: {}", lines[0]);
+    assert!(lines[1].starts_with(" S "), "rail shows project initial: {}", lines[1]);
+
+    // Focusing sidebar in rail mode opens full overlay drawer with active panes section.
+    app.focus = Focus::Sidebar;
+    let lines = render_lines(&app, &theme);
+    assert!(lines[0].contains("HIERO") && lines[0].contains("RAIL"));
+    assert!(lines.iter().any(|l| l.contains("─ panes ")), "drawer shows inline active panes");
+
+    // Sidebar hidden: breadcrumb appears in the top bar.
+    app.focus = Focus::Workspace;
+    app.set_sidebar(None, true);
+    let lines = render_lines(&app, &theme);
+    assert!(lines[0].contains("shosha › frontend"));
+
+    // Prefix armed: floating bottom bar + columnar cheat sheet appear.
+    app.armed = true;
+    let lines = render_lines(&app, &theme);
+    assert!(lines[29].contains("PREFIX"));
+    let sheet = lines[20..29].join("\n");
+    assert!(sheet.contains("Panes") && sheet.contains("Tabs") && sheet.contains("v/s") && sheet.contains("copy"));
+}
+
+#[test]
+fn confirm_dialog_and_theme_picker_and_tab_overflow_render() {
+    let mut app = sample_app();
+    let theme = Theme::default();
+
+    // Structured confirm dialog shows keycap actions.
+    app.dialog = Some(Dialog::Confirm {
+        kind: ConfirmKind::Delete("w1".into()),
+        message: "Delete workspace \"frontend\"?".into(),
+    });
+    let lines = render_lines(&app, &theme);
+    let screen = lines.join("\n");
+    assert!(screen.contains("[y]") && screen.contains("[k]") && screen.contains("[n]"));
+
+    // Theme picker renders all presets without dimming backdrop.
+    app.dialog = Some(Dialog::Theme { index: 1, previous: None });
+    let lines = render_lines(&app, &theme);
+    let screen = lines.join("\n");
+    assert!(screen.contains("tokyo-night") && screen.contains("catppuccin-mocha"));
+
+    // Tab overflow with many tabs shows ‹/› and hidden pane count.
+    app.dialog = None;
+    let ws = &mut app.doc.projects[0].workspaces[0];
+    for i in 3..=12 {
+        ws.tabs.push(Tab {
+            id: format!("t{i}"),
+            name: format!("workspace-tab-{i}"),
+            layout: Layout::Pane(Pane {
+                id: format!("pn{i}"),
+                name: None,
+                command: None,
+                terminal: None,
+                cwd: None,
+            }),
+            focus: format!("pn{i}"),
+            hidden: if i == 12 {
+                vec![Pane { id: "h1".into(), name: None, command: None, terminal: None, cwd: None }]
+            } else {
+                Vec::new()
+            },
+            hidden_by: None,
+        });
+    }
+    ws.active_tab = 11;
+    let lines = render_lines(&app, &theme);
+    assert!(lines[0].contains('‹'), "expected left overflow indicator: {}", lines[0]);
+    assert!(lines[0].contains("1 hidden"), "expected hidden pane indicator: {}", lines[0]);
+    assert!(lines[0].contains("12 workspace-tab-12"), "active tab must stay visible: {}", lines[0]);
+}
+
+#[test]
+fn dialogs_do_not_panic_on_narrow_terminal() {
+    let mut app = sample_app();
+    app.set_screen(Rect::new(0, 0, 20, 10));
+    let theme = Theme::default();
+    let mut term = Terminal::new(TestBackend::new(20, 10)).unwrap();
+
+    for dialog in [
+        Dialog::Confirm { kind: ConfirmKind::Delete("w1".into()), message: "Delete?".into() },
+        Dialog::Theme { index: 0, previous: None },
+        Dialog::Help(0),
+        Dialog::Form(Form {
+            kind: FormKind::Rename { id: "w1".into() },
+            title: "rename".into(),
+            fields: vec![Field {
+                label: "name",
+                placeholder: "",
+                is_dir: false,
+                input: crate::widgets::TextInput::new("frontend"),
+            }],
+            focus: 0,
+            error: None,
+        }),
+    ] {
+        app.dialog = Some(dialog);
+        term.draw(|f| draw(f, &app, &theme)).unwrap();
+    }
+}
+
+#[test]
+fn sidebar_hit_test_excludes_bottom_panes_drawer() {
+    let mut app = sample_app();
+    app.focus = Focus::Sidebar;
+    app.set_screen(Rect::new(0, 0, 100, 15));
+    // With height 15, inner height is 13 (>= 9), so bottom 2 rows inside the card are `─ panes ─`.
+    // Clicking row 13 (inside the panes drawer) must return Hit::Nothing, not a project/workspace.
+    assert_eq!(app.hit_test(2, 13), Hit::Nothing);
+    // Clicking row 1 (first inner row) hits project `p1`.
+    assert_eq!(app.hit_test(2, 1), Hit::Sidebar("p1".into()));
+}
+
+#[test]
+fn dialog_dims_backdrop() {
+    let mut app = sample_app();
+    app.dialog = Some(Dialog::Help(0));
+    let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    term.draw(|f| draw(f, &app, &Theme::default())).unwrap();
+    // Top-left cell (behind the centered help dialog) must be dimmed.
+    assert!(term.backend().buffer()[(1, 0)].modifier.contains(Modifier::DIM));
+}
+
+#[test]
+fn short_dir_formats_relative_and_basename() {
+    assert_eq!(short_dir("/home/cup/project/hiero", "/home/cup/project/hiero").as_deref(), Some("hiero"));
+    assert_eq!(
+        short_dir("/home/cup/project/hiero/crates/hiero", "/home/cup/project/hiero").as_deref(),
+        Some("crates/hiero")
+    );
+    assert_eq!(short_dir("/etc/nginx/conf.d", "/home/cup/project/hiero").as_deref(), Some("conf.d"));
+    assert_eq!(short_dir("", "/tmp"), None);
+}
+
+#[test]
+fn shell_pane_shows_folder_and_copy_draws_matches_and_scrollbar() {
+    use crate::copy::Copy;
+    use crate::widgets::PaneView;
+    use crossterm::event::{KeyCode, KeyEvent};
+
+    let mut app = sample_app();
+    // Switch to tab 2 (the unnamed shell pane `pn2`) and give it a subdirectory cwd.
+    app.doc.projects[0].workspaces[0].folder = "/home/cup/project/hiero".into();
+    app.doc.projects[0].workspaces[0].active_tab = 1;
+    if let Layout::Pane(p) = &mut app.doc.projects[0].workspaces[0].tabs[1].layout {
+        p.cwd = Some("/home/cup/project/hiero/crates/hiero".into());
+    }
+    app.focus = Focus::Workspace;
+
+    // Attach a synthetic PaneView with enough output to produce scrollback.
+    let mut view = PaneView::new("t2".into(), 72, 26, 200);
+    let mut feed = String::new();
+    for i in 0..60 {
+        feed.push_str(&format!("line {i:02} alpha beta\r\n"));
+    }
+    view.parser.process(feed.as_bytes());
+    let mut c = Copy::new("pn2".into(), (72, 26), 1, view.parser.screen());
+    // Search for "alpha" so matches are highlighted.
+    for ch in "/alpha".chars() {
+        c.key(view.parser.screen_mut(), KeyEvent::from(KeyCode::Char(ch)));
+    }
+    c.key(view.parser.screen_mut(), KeyEvent::from(KeyCode::Enter));
+    let mut slot = crate::ws_app::Slot::default();
+    slot.view = Some(view);
+    app.slots.insert("pn2".into(), slot);
+    app.copy = Some(c);
+
+    let theme = Theme::default();
+    let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    term.draw(|f| draw(f, &app, &theme)).unwrap();
+    let buf = term.backend().buffer();
+
+    // Pane top title row (y = 1) shows `shell · crates/hiero`.
+    let top_row: String = (26..100).map(|x| buf[(x, 1)].symbol()).collect();
+    assert!(top_row.contains("shell · crates/hiero"), "got: {top_row}");
+
+    // Right border (x = 99) has at least one scrollbar thumb cell `┃`.
+    let has_thumb = (2..28).any(|y| buf[(99, y)].symbol() == "┃");
+    assert!(has_thumb, "expected copy-mode scrollbar thumb on right border");
+
+    // At least one cell on screen has the search match background color.
+    let match_bg = theme.copy_match().bg;
+    let has_match = (2..28).any(|y| (27..99).any(|x| Some(buf[(x, y)].bg) == match_bg));
+    assert!(has_match, "expected search match highlight");
+}
+
+#[test]
+fn inbox_modal_and_pane_telemetry_render() {
+    let mut app = sample_app();
+    app.focus = Focus::Workspace;
+    // Attach a live terminal with progress & blocked message to pane `pn1`.
+    if let Layout::Pane(p) = &mut app.doc.projects[0].workspaces[0].tabs[0].layout {
+        p.terminal = Some("t1".into());
+    }
+    let t = hc_client::Terminal {
+        address: "t1".into(),
+        name: None,
+        labels: Default::default(),
+        argv: vec!["claude".into()],
+        cwd: "/tmp".into(),
+        state: hc_client::TerminalState::Live,
+        created_ms: 0,
+        finished_ms: None,
+        cols: 80,
+        rows: 24,
+        title: String::new(),
+        turn: 4,
+        status: Some(hc_client::Status {
+            state: "blocked".into(),
+            app: "claude".into(),
+            kind: Some("permission".into()),
+            msg: "Allow Bash?".into(),
+            progress: Some(50),
+            title: String::new(),
+        }),
+        status_ms: Some(1_000),
+        records: Default::default(),
+        reported: true,
+        foreground: None,
+        pid: None,
+        parent: None,
+        template: None,
+        keep: false,
+        reason: None,
+        exit_code: None,
+        signal: None,
+    };
+    app.set.reset(1, vec![t]);
+
+    let theme = Theme::default();
+    let lines = render_lines(&app, &theme);
+    let screen = lines.join("\n");
+    assert!(screen.contains("▰▰▱▱ 50%"), "expected progress bar in pane header: {screen}");
+    assert!(screen.contains("permission: Allow Bash?"), "expected status pill on pane border: {screen}");
+
+    // Open the Agent Inbox modal and populate preview text.
+    app.open_inbox();
+    app.on_preview("t1", Ok("Do you want to run `cargo test`? (y/n)".into()));
+    let lines = render_lines(&app, &theme);
+    let screen = lines.join("\n");
+    assert!(screen.contains("Agent Inbox"), "expected inbox title: {screen}");
+    assert!(screen.contains("Do you want to run `cargo test`?"), "expected preview content: {screen}");
+    assert!(screen.contains("approve/deny"), "expected inbox footer hints: {screen}");
+}

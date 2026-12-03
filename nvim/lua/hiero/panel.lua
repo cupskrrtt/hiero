@@ -496,7 +496,7 @@ function watchv.start()
     return watchv.list[i] and i or nil
   end
   local function add()
-    vim.ui.input({ prompt = "watchv: " }, function(text)
+    vim.ui.input({ prompt = "watch: " }, function(text)
       if text and vim.trim(text) ~= "" then
         call("_watch_add", vim.v.servername, vim.trim(text))
       end
@@ -507,7 +507,7 @@ function watchv.start()
     if not i then
       return add()
     end
-    vim.ui.input({ prompt = "watchv: ", default = watchv.list[i].expr }, function(text)
+    vim.ui.input({ prompt = "watch: ", default = watchv.list[i].expr }, function(text)
       if text and vim.trim(text) ~= "" then
         call("_watch_set", vim.v.servername, i, vim.trim(text))
       end
@@ -534,18 +534,16 @@ function watchv.on_watches(list)
   render_watches()
 end
 
-function watchv.on_running()
+function watchv.on_running(note)
   for _, w in ipairs(watchv.list) do
     w.stale = true
   end
-  watchv.note = "● running"
+  watchv.note = note or "● running"
   render_watches()
 end
 
 function watchv.on_event(text)
-  watchv.on_running()
-  watchv.note = "● " .. text
-  render_watches()
+  watchv.on_running("● " .. text)
 end
 
 -- Breakpoints ----------------------------------------------------------------

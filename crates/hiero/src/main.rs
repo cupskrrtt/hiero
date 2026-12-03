@@ -110,11 +110,18 @@ fn init_logging(screen: bool) {
 /// Where this process runs if it is inside one of Hiero's own panes:
 /// "project › workspace", or a generic name when the doc can't say.
 async fn inside_hiero() -> Option<String> {
-    let hc = tokio::time::timeout(std::time::Duration::from_secs(2), Client::connect()).await.ok().and_then(Result::ok);
     let mut pane = std::env::var(ws_app::ENV_PANE).ok().filter(|s| !s.is_empty());
-    if pane.is_none() {
+    let me = if pane.is_none() {
         // Panes started before HIERO_PANE existed carry only the label.
-        let me = std::env::var("HC_TERMINAL_ID").ok().filter(|s| !s.is_empty())?;
+        Some(std::env::var("HC_TERMINAL_ID").ok().filter(|s| !s.is_empty())?)
+    } else {
+        None
+    };
+    let hc = tokio::time::timeout(std::time::Duration::from_secs(2), Client::connect())
+        .await
+        .ok()
+        .and_then(Result::ok);
+    if let Some(me) = me {
         pane = hc.as_ref()?.get(&me).await.ok()?.labels.get(ws_app::LABEL_PANE).cloned();
     }
     let pane = pane?;

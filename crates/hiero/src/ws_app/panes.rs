@@ -145,13 +145,9 @@ impl WsApp {
             return;
         }
         let ops = workspace::cwd_ops(&self.doc, &self.set);
-        if ops.is_empty() {
-            return;
+        if !ops.is_empty() {
+            self.edit_all(ops);
         }
-        for op in &ops {
-            let _ = workspace::apply(&mut self.doc, op);
-        }
-        self.actions.push(Action::Update(ops));
     }
 
     /// End programs labelled with a pane that their (still existing) workspace
@@ -233,7 +229,7 @@ impl WsApp {
         let mut gone: Vec<String> = self
             .slots
             .iter()
-            .filter(|(id, s)| !panes.contains(id) && !(s.live() && self.doc.has_pane(id)))
+            .filter(|(id, s)| !(panes.contains(id) || s.live() && self.doc.has_pane(id)))
             .map(|(id, _)| id.clone())
             .collect();
         gone.sort();
@@ -652,7 +648,7 @@ impl WsApp {
             }
             StreamMsg::Resize { .. } => {}
             StreamMsg::Closed(reason) => {
-                view.ended = Some(crate::widgets::describe_close(reason.as_ref()));
+                view.ended = Some(describe_close(reason.as_ref()));
                 slot.lost = true;
                 slot.pending = None;
             }
@@ -660,34 +656,28 @@ impl WsApp {
         on_screen
     }
 
-    /// The focused pane takes keys: attached and its program still runs.
-    pub fn pane_live(&self) -> bool {
+    fn focused_view(&self) -> Option<&PaneView> {
         self.focused_pane()
             .and_then(|id| self.slots.get(&id))
             .and_then(|s| s.view.as_ref())
-            .is_some_and(|v| v.ended.is_none())
+    }
+
+    /// The focused pane takes keys: attached and its program still runs.
+    pub fn pane_live(&self) -> bool {
+        self.focused_view().is_some_and(|v| v.ended.is_none())
     }
 
     /// Cursor-key mode of the focused pane's program, for encoding keys.
     pub fn focused_app_cursor(&self) -> bool {
-        self.focused_pane()
-            .and_then(|id| self.slots.get(&id))
-            .and_then(|s| s.view.as_ref())
-            .is_some_and(|v| v.parser.screen().application_cursor())
+        self.focused_view().is_some_and(|v| v.parser.screen().application_cursor())
     }
 
     pub fn focused_bracketed_paste(&self) -> bool {
-        self.focused_pane()
-            .and_then(|id| self.slots.get(&id))
-            .and_then(|s| s.view.as_ref())
-            .is_some_and(|v| v.parser.screen().bracketed_paste())
+        self.focused_view().is_some_and(|v| v.parser.screen().bracketed_paste())
     }
 
     pub fn focused_win32_input(&self) -> bool {
-        self.focused_pane()
-            .and_then(|id| self.slots.get(&id))
-            .and_then(|s| s.view.as_ref())
-            .is_some_and(|v| v.parser.screen().win32_input_mode())
+        self.focused_view().is_some_and(|v| v.parser.screen().win32_input_mode())
     }
 
     /// The terminal address recorded for a pane.
@@ -695,11 +685,31 @@ impl WsApp {
         self.doc.pane(pane).and_then(|(_, _, p)| p.terminal.clone())
     }
 
-    /// Apply an edit to our copy right away (so the next key already sees it)
-    /// and send it to the document.
-    pub(super) fn edit(&mut self, op: WsOp) {
-        let _ = workspace::apply(&mut self.doc, &op);
-        self.actions.push(Action::Update(vec![op]));
+    /// Apply edits to our copy right away (so the next key already sees them)
+    /// and send them to the document.
+    pub(super) fn edit_all(&mut self, ops: Vec<WsOp>) {
+        if ops.is_empty() {
+            return;
+        }
+        for op in &ops {
+            let _ = workspace::apply(&mut self.doc, op);
+        }
+        self.actions.push(Action::Update(ops));
         self.sync();
+    }
+
+    pub(super) fn edit(&mut self, op: WsOp) {
+        self.edit_all(vec![op]);
+    }
+}
+
+fn describe_close(reason: Option<&serde_json::Value>) -> String {
+    let Some(r) = reason else {
+        return "stream closed".into();
+    };
+    let why = r.get("reason").and_then(|v| v.as_str()).unwrap_or("closed");
+    match r.get("exit_code").and_then(|v| v.as_i64()) {
+        Some(code) => format!("{why} (code {code})"),
+        None => why.replace('_', " "),
     }
 }

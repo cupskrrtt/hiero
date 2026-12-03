@@ -210,121 +210,7 @@ async fn event_loop(
 
         let actions = std::mem::take(&mut app.actions);
         dirty |= !actions.is_empty();
-        for action in actions {
-            match action {
-                Action::Detach(pane) => {
-                    if let Some(h) = handles.remove(&pane) {
-                        let _ = h.cmd.send(PaneCmd::Close);
-                    }
-                }
-                Action::Resize { pane, cols, rows } => {
-                    if let Some(h) = handles.get(&pane) {
-                        let _ = h.cmd.send(PaneCmd::Resize(cols, rows));
-                    }
-                }
-                // After any resize on the same channel, so the terminal has the size first.
-                Action::SizeReport { pane, cols, rows } => {
-                    if let Some(h) = handles.get(&pane) {
-                        let _ = h.cmd.send(PaneCmd::Input(format!("\x1b[48;{rows};{cols};0;0t").into_bytes()));
-                    }
-                }
-                Action::Clipboard(text) => crate::copy::to_clipboard(&text),
-                Action::LoadDoc => {
-                    if let Some(c) = &client {
-                        let (c, tx) = (c.clone(), tx.clone());
-                        tokio::spawn(async move {
-                            let _ = tx.send(Msg::Doc(workspace::load(&c).await));
-                        });
-                    }
-                }
-                Action::Update(ops) => match &client {
-                    Some(c) => {
-                        let (c, tx) = (c.clone(), tx.clone());
-                        tokio::spawn(async move {
-                            let _ = tx.send(Msg::Updated(workspace::update(&c, &ops).await));
-                        });
-                    }
-                    None => app.flash_error("not connected to herdr-core"),
-                },
-                Action::Kill(addrs) => {
-                    if let Some(c) = &client {
-                        let c = c.clone();
-                        tokio::spawn(async move {
-                            for a in addrs {
-                                kill_and_remove(&c, &a).await;
-                            }
-                        });
-                    }
-                }
-                Action::Start { pane, params } => match &client {
-                    Some(c) => {
-                        tokio::spawn(start_pane(c.clone(), pane, params, tx.clone()));
-                    }
-                    None => app.on_started(&pane, Err("not connected to herdr-core".into())),
-                },
-                Action::Open { plan, attempt, cols, rows } => match &client {
-                    Some(c) => {
-                        tokio::spawn(open_pane(c.clone(), path.clone(), plan, attempt, (cols, rows), tx.clone()));
-                    }
-                    None => {
-                        let pane = plan.pane().to_string();
-                        app.on_opened(&pane, attempt, Err("not connected to herdr-core".into()));
-                    }
-                },
-                Action::Redraw => {
-                    full_repaint = true;
-                    dirty = true;
-                }
-                Action::SetTheme(preset) => {
-                    theme = match preset {
-                        Some(name) => Theme::preset(&name).unwrap_or_else(|_| config::get().theme()),
-                        None => config::get().theme(),
-                    };
-                    dirty = true;
-                }
-                Action::ReadPreview { addr, lines } => match &client {
-                    Some(c) => {
-                        let (c, tx) = (c.clone(), tx.clone());
-                        tokio::spawn(async move {
-                            let result = c.read(&addr, lines).await.map(|r| r.text).map_err(|e| e.to_string());
-                            let _ = tx.send(Msg::Preview { addr, result });
-                        });
-                    }
-                    None => app.on_preview(&addr, Err("not connected to herdr-core".into())),
-                },
-                Action::SendText { addr, text, force } => match &client {
-                    Some(c) => {
-                        let (c, tx) = (c.clone(), tx.clone());
-                        tokio::spawn(async move {
-                            let result = c.send_with(&addr, &text, force).await.map(|_| ()).map_err(|e| e.to_string());
-                            let _ = tx.send(Msg::AgentAction { addr, what: "sent reply", result });
-                        });
-                    }
-                    None => app.on_agent_action(&addr, "sent reply", Err("not connected to herdr-core".into())),
-                },
-                Action::SendKeys { addr, keys } => match &client {
-                    Some(c) => {
-                        let (c, tx) = (c.clone(), tx.clone());
-                        tokio::spawn(async move {
-                            let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
-                            let result = c.keys(&addr, &refs).await.map(|_| ()).map_err(|e| e.to_string());
-                            let _ = tx.send(Msg::AgentAction { addr, what: "sent keys", result });
-                        });
-                    }
-                    None => app.on_agent_action(&addr, "sent keys", Err("not connected to herdr-core".into())),
-                },
-                Action::Interrupt { addr } => match &client {
-                    Some(c) => {
-                        let (c, tx) = (c.clone(), tx.clone());
-                        tokio::spawn(async move {
-                            let result = c.interrupt(&addr).await.map(|_| ()).map_err(|e| e.to_string());
-                            let _ = tx.send(Msg::AgentAction { addr, what: "interrupted", result });
-                        });
-                    }
-                    None => app.on_agent_action(&addr, "interrupted", Err("not connected to herdr-core".into())),
-                },
-            }
-        }
+        dispatch_actions(actions, &mut app, &client, &path, &tx, &mut handles, &mut theme, &mut full_repaint, &mut dirty);
 
         // Tell the programs which pane has the keyboard.
         let focused = app.focused_pane();
@@ -443,47 +329,10 @@ async fn event_loop(
                     notify::alert(&a.what, &a.title, &a.body);
                 }
             }
-            Some(msg) = rx.recv() => { dirty = true; match msg {
-                Msg::Connected(Ok((c, _name))) => {
-                    connecting = false;
-                    let (c2, tx) = (c.clone(), tx.clone());
-                    tokio::spawn(async move {
-                        let _ = tx.send(Msg::Doc(workspace::load(&c2).await));
-                    });
-                    client = Some(c);
-                    app.on_connected();
-                }
-                Msg::Connected(Err(e)) => {
-                    connecting = false;
-                    tracing::debug!("request connection failed: {e}");
-                    next_connect = Instant::now() + RECONNECT_DELAY;
-                }
-                Msg::Doc(Ok(doc)) | Msg::Updated(Ok(doc)) => app.on_doc(doc),
-                Msg::Doc(Err(e)) => {
-                    tracing::debug!("load doc: {e}");
-                    app.flash_error(&format!("can't read workspaces: {e}"));
-                }
-                Msg::Updated(Err(e)) => app.flash_error(&e),
-                Msg::Started { pane, result } => app.on_started(&pane, result),
-                Msg::Opened { pane: id, attempt, addr, cols, rows, result } => match result {
-                    Ok(stream) if app.on_opened(&id, attempt, Ok((addr, cols, rows))) => {
-                        let (cmd, cmds) = mpsc::unbounded_channel();
-                        // The focus event of a pane that was attached just now.
-                        let _ = cmd.send(PaneCmd::Focus(app.focused_pane().as_deref() == Some(id.as_str())));
-                        let task = tokio::spawn(pane_task(id.clone(), attempt, *stream, cmds, out_tx.clone()));
-                        handles.insert(id, Handle { attempt, cmd, task });
-                    }
-                    // The person moved on meanwhile.
-                    Ok(stream) => {
-                        tokio::spawn(stream.close());
-                    }
-                    Err(e) => {
-                        app.on_opened(&id, attempt, Err(e));
-                    }
-                },
-                Msg::Preview { addr, result } => app.on_preview(&addr, result),
-                Msg::AgentAction { addr, what, result } => app.on_agent_action(&addr, what, result),
-            } }
+            Some(msg) = rx.recv() => {
+                dirty = true;
+                handle_msg(msg, &mut app, &mut client, &mut connecting, &mut next_connect, &tx, &out_tx, &mut handles);
+            }
             Some(first) = out_rx.recv() => {
                 // Output of a pane that is not on screen changes nothing we draw.
                 dirty |= on_stream_out(&mut app, &mut handles, first);
@@ -520,6 +369,199 @@ async fn event_loop(
     Ok(())
 }
 
+const NOT_CONNECTED: &str = "not connected to herdr-core";
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_actions(
+    actions: Vec<Action>,
+    app: &mut WsApp,
+    client: &Option<Client>,
+    path: &std::path::Path,
+    tx: &mpsc::UnboundedSender<Msg>,
+    handles: &mut HashMap<String, Handle>,
+    theme: &mut Theme,
+    full_repaint: &mut bool,
+    dirty: &mut bool,
+) {
+    for action in actions {
+        match action {
+            Action::Detach(pane) => {
+                if let Some(h) = handles.remove(&pane) {
+                    let _ = h.cmd.send(PaneCmd::Close);
+                }
+            }
+            Action::Resize { pane, cols, rows } => {
+                if let Some(h) = handles.get(&pane) {
+                    let _ = h.cmd.send(PaneCmd::Resize(cols, rows));
+                }
+            }
+            // After any resize on the same channel, so the terminal has the size first.
+            Action::SizeReport { pane, cols, rows } => {
+                if let Some(h) = handles.get(&pane) {
+                    let _ = h.cmd.send(PaneCmd::Input(format!("\x1b[48;{rows};{cols};0;0t").into_bytes()));
+                }
+            }
+            Action::Clipboard(text) => crate::copy::to_clipboard(&text),
+            Action::LoadDoc => {
+                if let Some(c) = client {
+                    let (c, tx) = (c.clone(), tx.clone());
+                    tokio::spawn(async move {
+                        let _ = tx.send(Msg::Doc(workspace::load(&c).await));
+                    });
+                }
+            }
+            Action::Update(ops) => match client {
+                Some(c) => {
+                    let (c, tx) = (c.clone(), tx.clone());
+                    tokio::spawn(async move {
+                        let _ = tx.send(Msg::Updated(workspace::update(&c, &ops).await));
+                    });
+                }
+                None => app.flash_error(NOT_CONNECTED),
+            },
+            Action::Kill(addrs) => {
+                if let Some(c) = client {
+                    let c = c.clone();
+                    tokio::spawn(async move {
+                        for a in addrs {
+                            kill_and_remove(&c, &a).await;
+                        }
+                    });
+                }
+            }
+            Action::Start { pane, params } => match client {
+                Some(c) => {
+                    tokio::spawn(start_pane(c.clone(), pane, params, tx.clone()));
+                }
+                None => app.on_started(&pane, Err(NOT_CONNECTED.into())),
+            },
+            Action::Open { plan, attempt, cols, rows } => match client {
+                Some(c) => {
+                    tokio::spawn(open_pane(c.clone(), path.to_path_buf(), plan, attempt, (cols, rows), tx.clone()));
+                }
+                None => {
+                    let pane = plan.pane().to_string();
+                    app.on_opened(&pane, attempt, Err(NOT_CONNECTED.into()));
+                }
+            },
+            Action::Redraw => {
+                *full_repaint = true;
+                *dirty = true;
+            }
+            Action::SetTheme(preset) => {
+                *theme = match preset {
+                    Some(name) => Theme::preset(&name).unwrap_or_else(|_| config::get().theme()),
+                    None => config::get().theme(),
+                };
+                *dirty = true;
+            }
+            Action::ReadPreview { addr, lines } => match client {
+                Some(c) => {
+                    let (c, tx) = (c.clone(), tx.clone());
+                    tokio::spawn(async move {
+                        let result = c.read(&addr, lines).await.map(|r| r.text).map_err(|e| e.to_string());
+                        let _ = tx.send(Msg::Preview { addr, result });
+                    });
+                }
+                None => app.on_preview(&addr, Err(NOT_CONNECTED.into())),
+            },
+            Action::SendText { addr, text, force } => {
+                run_agent_action(app, client, tx, addr, "sent reply", move |c, a| async move {
+                    c.send_with(&a, &text, force).await.map(|_| ())
+                });
+            }
+            Action::SendKeys { addr, keys } => {
+                run_agent_action(app, client, tx, addr, "sent keys", move |c, a| async move {
+                    let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+                    c.keys(&a, &refs).await.map(|_| ())
+                });
+            }
+            Action::Interrupt { addr } => {
+                run_agent_action(app, client, tx, addr, "interrupted", move |c, a| async move {
+                    c.interrupt(&a).await.map(|_| ())
+                });
+            }
+        }
+    }
+}
+
+fn run_agent_action<F, Fut>(
+    app: &mut WsApp,
+    client: &Option<Client>,
+    tx: &mpsc::UnboundedSender<Msg>,
+    addr: String,
+    what: &'static str,
+    f: F,
+) where
+    F: FnOnce(Client, String) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = hc_client::Result<()>> + Send + 'static,
+{
+    match client {
+        Some(c) => {
+            let (c, tx) = (c.clone(), tx.clone());
+            tokio::spawn(async move {
+                let result = f(c, addr.clone()).await.map_err(|e| e.to_string());
+                let _ = tx.send(Msg::AgentAction { addr, what, result });
+            });
+        }
+        None => app.on_agent_action(&addr, what, Err(NOT_CONNECTED.into())),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_msg(
+    msg: Msg,
+    app: &mut WsApp,
+    client: &mut Option<Client>,
+    connecting: &mut bool,
+    next_connect: &mut Instant,
+    tx: &mpsc::UnboundedSender<Msg>,
+    out_tx: &mpsc::Sender<StreamOut>,
+    handles: &mut HashMap<String, Handle>,
+) {
+    match msg {
+        Msg::Connected(Ok((c, _name))) => {
+            *connecting = false;
+            let (c2, tx) = (c.clone(), tx.clone());
+            tokio::spawn(async move {
+                let _ = tx.send(Msg::Doc(workspace::load(&c2).await));
+            });
+            *client = Some(c);
+            app.on_connected();
+        }
+        Msg::Connected(Err(e)) => {
+            *connecting = false;
+            tracing::debug!("request connection failed: {e}");
+            *next_connect = Instant::now() + RECONNECT_DELAY;
+        }
+        Msg::Doc(Ok(doc)) | Msg::Updated(Ok(doc)) => app.on_doc(doc),
+        Msg::Doc(Err(e)) => {
+            tracing::debug!("load doc: {e}");
+            app.flash_error(&format!("can't read workspaces: {e}"));
+        }
+        Msg::Updated(Err(e)) => app.flash_error(&e),
+        Msg::Started { pane, result } => app.on_started(&pane, result),
+        Msg::Opened { pane: id, attempt, addr, cols, rows, result } => match result {
+            Ok(stream) if app.on_opened(&id, attempt, Ok((addr, cols, rows))) => {
+                let (cmd, cmds) = mpsc::unbounded_channel();
+                // The focus event of a pane that was attached just now.
+                let _ = cmd.send(PaneCmd::Focus(app.focused_pane().as_deref() == Some(id.as_str())));
+                let task = tokio::spawn(pane_task(id.clone(), attempt, *stream, cmds, out_tx.clone()));
+                handles.insert(id, Handle { attempt, cmd, task });
+            }
+            // The person moved on meanwhile.
+            Ok(stream) => {
+                tokio::spawn(stream.close());
+            }
+            Err(e) => {
+                app.on_opened(&id, attempt, Err(e));
+            }
+        },
+        Msg::Preview { addr, result } => app.on_preview(&addr, result),
+        Msg::AgentAction { addr, what, result } => app.on_agent_action(&addr, what, result),
+    }
+}
+
 /// Paint one frame to the outer terminal, wrapping in DEC mode 2026
 /// (synchronized output) so clear + redraw lands atomically on terminals that
 /// support it (Linux terminals and Windows Terminal; legacy Windows consoles
@@ -551,7 +593,7 @@ const STREAM_BATCH: usize = 32;
 /// current one). True when that changed something on screen.
 fn on_stream_out(app: &mut WsApp, handles: &mut HashMap<String, Handle>, o: StreamOut) -> bool {
     let StreamOut { pane, attempt, msg } = o;
-    if !handles.get(&pane).is_some_and(|h| h.attempt == attempt) {
+    if handles.get(&pane).is_none_or(|h| h.attempt != attempt) {
         return false;
     }
     if matches!(msg, StreamMsg::Closed(_)) {
@@ -580,23 +622,29 @@ pub async fn kill_and_remove(c: &Client, addr: &str) {
     }
 }
 
+/// Start a terminal and record its address in the workspace document.
+async fn run_and_record(
+    c: &Client,
+    pane: &str,
+    params: &hc_client::RunParams,
+    tx: &mpsc::UnboundedSender<Msg>,
+) -> Result<String, hc_client::Error> {
+    let t = c.run(params).await?;
+    let op = WsOp::SetTerminal { pane: pane.to_string(), terminal: Some(t.address.clone()) };
+    match workspace::update(c, &[op]).await {
+        Ok(doc) => {
+            let _ = tx.send(Msg::Doc(Ok(doc)));
+        }
+        Err(e) => tracing::warn!("could not record terminal {}: {e}", t.address),
+    }
+    Ok(t.address)
+}
+
 /// Start a terminal for a pane that is not on screen and record it. The
 /// document update goes to the loop before `Started`, so the pane already
 /// has its address when the start counts as done.
 async fn start_pane(c: Client, pane: String, params: hc_client::RunParams, tx: mpsc::UnboundedSender<Msg>) {
-    let result = match c.run(&params).await {
-        Ok(t) => {
-            let op = WsOp::SetTerminal { pane: pane.clone(), terminal: Some(t.address.clone()) };
-            match workspace::update(&c, &[op]).await {
-                Ok(doc) => {
-                    let _ = tx.send(Msg::Doc(Ok(doc)));
-                }
-                Err(e) => tracing::warn!("could not record terminal {}: {e}", t.address),
-            }
-            Ok(t.address)
-        }
-        Err(e) => Err(e.to_string()),
-    };
+    let result = run_and_record(&c, &pane, &params, &tx).await.map_err(|e| e.to_string());
     let _ = tx.send(Msg::Started { pane, result });
 }
 
@@ -609,17 +657,8 @@ async fn open_pane(c: Client, path: PathBuf, plan: Plan, attempt: u64, size: (u1
         Plan::Attach { addr, .. } => addr,
         // Nothing to attach to; the app never asks for this.
         Plan::Ended { .. } => return,
-        Plan::Start { pane, params } => match c.run(&params).await {
-            Ok(t) => {
-                let op = WsOp::SetTerminal { pane, terminal: Some(t.address.clone()) };
-                match workspace::update(&c, &[op]).await {
-                    Ok(doc) => {
-                        let _ = tx.send(Msg::Doc(Ok(doc)));
-                    }
-                    Err(e) => tracing::warn!("could not record terminal {}: {e}", t.address),
-                }
-                t.address
-            }
+        Plan::Start { pane, params } => match run_and_record(&c, &pane, &params, &tx).await {
+            Ok(addr) => addr,
             Err(e) => {
                 let _ = tx.send(fail(format!("can't start a terminal: {e}")));
                 return;

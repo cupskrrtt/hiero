@@ -104,13 +104,15 @@ fn is_word(c: char) -> bool {
 
 /// Smart case: a query with no capitals matches either case.
 fn find_in(hay: &str, needle: &str) -> Vec<usize> {
-    let fold = !needle.chars().any(char::is_uppercase);
-    let (h, n) = if fold { (hay.to_lowercase(), needle.to_lowercase()) } else { (hay.to_string(), needle.to_string()) };
+    if needle.chars().any(char::is_uppercase) {
+        return hay.match_indices(needle).map(|(i, _)| i).collect();
+    }
+    let h = hay.to_lowercase();
     // Lowercasing can change byte lengths; only trust positions when it didn't.
     if h.len() != hay.len() {
         return hay.match_indices(needle).map(|(i, _)| i).collect();
     }
-    h.match_indices(&n).map(|(i, _)| i).collect()
+    h.match_indices(needle).map(|(i, _)| i).collect()
 }
 
 impl Copy {
@@ -161,7 +163,7 @@ impl Copy {
     }
 
     /// The active search query: live prompt text while typing, else the last search.
-    pub fn active_query(&self) -> Option<&str> {
+    fn active_query(&self) -> Option<&str> {
         if let Some(p) = &self.prompt {
             let q = p.input.value();
             return (!q.is_empty()).then_some(q);
@@ -320,7 +322,7 @@ impl Copy {
     fn search(&mut self, s: &mut vt100::Screen, query: &str, forward: bool) -> Step {
         let first = base(s);
         let n = s.line_count();
-        let start = self.cur.line - first;
+        let start = self.cur.line.saturating_sub(first);
         for step in 0..=n {
             let i = if forward { (start + step) % n } else { (start + n - step % n) % n };
             let id = first + i;

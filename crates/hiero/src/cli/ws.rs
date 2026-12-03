@@ -59,6 +59,7 @@ pub async fn run(cmd: WsCmd) -> Result<()> {
     let project = |name: &str| {
         doc.project_by_name(name).ok_or_else(|| anyhow::anyhow!("no project named \"{name}\""))
     };
+    let mut terms_to_kill: Vec<String> = Vec::new();
     let op = match cmd {
         WsCmd::List => {
             print!("{}", workspace::render_tree(&doc));
@@ -90,7 +91,7 @@ pub async fn run(cmd: WsCmd) -> Result<()> {
             let p = project(&args[0])?;
             match &args[..] {
                 [_, new] => WsOp::RenameProject { id: p.id.clone(), name: new.clone() },
-                [_, w, new] => WsOp::RenameWorkspace { id: find_ws(p, w)?, name: new.clone() },
+                [_, w, new] => WsOp::RenameWorkspace { id: find_ws(p, w)?.id.clone(), name: new.clone() },
                 _ => unreachable!("clap allows 2 or 3 arguments"),
             }
         }
@@ -99,31 +100,24 @@ pub async fn run(cmd: WsCmd) -> Result<()> {
             let (op, wss): (WsOp, Vec<&workspace::Workspace>) = match &args[..] {
                 [_] => (WsOp::DeleteProject { id: p.id.clone() }, p.workspaces.iter().collect()),
                 [_, w] => {
-                    let id = find_ws(p, w)?;
-                    let w = p.workspaces.iter().find(|x| x.id == id).expect("found above");
-                    (WsOp::DeleteWorkspace { id }, vec![w])
+                    let w = find_ws(p, w)?;
+                    (WsOp::DeleteWorkspace { id: w.id.clone() }, vec![w])
                 }
                 _ => unreachable!("clap allows 1 or 2 arguments"),
             };
             // Its programs: the ones the document knows, and any labelled with it.
-            let mut terms: Vec<String> = Vec::new();
             if !keep {
                 for w in &wss {
-                    terms.extend(w.all_panes().iter().filter_map(|p| p.terminal.clone()));
+                    terms_to_kill.extend(w.all_panes().iter().filter_map(|p| p.terminal.clone()));
                     let labels = hc_client::Labels::from([(ws_app::LABEL_WS.to_string(), w.id.clone())]);
                     if let Ok(list) = hc.list(false, &labels).await {
-                        terms.extend(list.terminals.into_iter().map(|t| t.address));
+                        terms_to_kill.extend(list.terminals.into_iter().map(|t| t.address));
                     }
                 }
-                terms.sort();
-                terms.dedup();
+                terms_to_kill.sort();
+                terms_to_kill.dedup();
             }
-            workspace::update(&hc, &[op]).await.map_err(anyhow::Error::msg)?;
-            println!("ok");
-            for addr in terms {
-                ws_tui::kill_and_remove(&hc, &addr).await;
-            }
-            return Ok(());
+            op
         }
         WsCmd::Move { args } => {
             let p = project(&args[0])?;
@@ -134,18 +128,20 @@ pub async fn run(cmd: WsCmd) -> Result<()> {
             };
             match &args[..] {
                 [_, _] => WsOp::MoveProject { id: p.id.clone(), dir },
-                [_, w, _] => WsOp::MoveWorkspace { id: find_ws(p, w)?, dir },
+                [_, w, _] => WsOp::MoveWorkspace { id: find_ws(p, w)?.id.clone(), dir },
                 _ => unreachable!("clap allows 2 or 3 arguments"),
             }
         }
     };
     workspace::update(&hc, &[op]).await.map_err(anyhow::Error::msg)?;
     println!("ok");
+    for addr in terms_to_kill {
+        ws_tui::kill_and_remove(&hc, &addr).await;
+    }
     Ok(())
 }
 
-fn find_ws(p: &workspace::Project, name: &str) -> Result<String> {
+fn find_ws<'a>(p: &'a workspace::Project, name: &str) -> Result<&'a workspace::Workspace> {
     p.workspace_by_name(name)
-        .map(|w| w.id.clone())
         .ok_or_else(|| anyhow::anyhow!("project \"{}\" has no workspace named \"{name}\"", p.name))
 }

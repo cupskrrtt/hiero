@@ -81,21 +81,33 @@ pub enum PaneCmd {
     },
 }
 
+fn env_nonempty(k: &str) -> Option<String> {
+    std::env::var(k).ok().filter(|s| !s.is_empty())
+}
+
+fn target_pane(pane: Option<String>) -> Result<String> {
+    pane.or_else(|| env_nonempty(ws_app::ENV_PANE))
+        .ok_or_else(|| anyhow::anyhow!("not inside a Hiero pane (no ${}): pass --pane ID", ws_app::ENV_PANE))
+}
+
+/// Sort and deduplicate `items`, keeping `last` (if present) at the very end.
+fn sort_dedup_last(items: &mut Vec<String>, last: Option<&str>) {
+    items.sort_by(|a, b| (last == Some(a.as_str())).cmp(&(last == Some(b.as_str()))).then_with(|| a.cmp(b)));
+    items.dedup();
+}
+
 /// `hiero pane split` and `close`: edit the document; the open UI starts and drops the terminals.
 pub async fn run(cmd: PaneCmd) -> Result<()> {
     use workspace::{Dir, SplitRequest, WsOp, new_id};
     if let PaneCmd::Follow { file } = &cmd {
         return follow(file);
     }
-    let env = |k: &str| std::env::var(k).ok().filter(|s| !s.is_empty());
     let hc = Client::connect().await?;
     let doc = workspace::load(&hc).await.map_err(anyhow::Error::msg)?;
     match cmd {
         PaneCmd::Split { pane, dir, size, name, no_focus, reuse, command } => {
-            let own = env(ws_app::ENV_PANE);
-            let target = pane
-                .or_else(|| own.clone())
-                .ok_or_else(|| anyhow::anyhow!("not inside a Hiero pane (no ${}): pass --pane ID", ws_app::ENV_PANE))?;
+            let own = env_nonempty(ws_app::ENV_PANE);
+            let target = target_pane(pane)?;
             let req = SplitRequest {
                 dir: match dir {
                     PaneDir::Right => Dir::Horizontal,
@@ -121,9 +133,9 @@ pub async fn run(cmd: PaneCmd) -> Result<()> {
         PaneCmd::Close { ids, names, missing_ok } => {
             let mut ids = ids;
             if !names.is_empty() {
-                let ws = env(ws_app::ENV_PANE)
+                let ws = env_nonempty(ws_app::ENV_PANE)
                     .and_then(|p| doc.pane(&p).map(|(w, ..)| w.id.clone()))
-                    .or_else(|| env(ws_app::ENV_WS))
+                    .or_else(|| env_nonempty(ws_app::ENV_WS))
                     .ok_or_else(|| anyhow::anyhow!("not inside a Hiero pane (no ${}): close by id", ws_app::ENV_PANE))?;
                 let (_, w) = doc.workspace(&ws).ok_or_else(|| anyhow::anyhow!("no workspace {ws}"))?;
                 for name in &names {
@@ -134,11 +146,10 @@ pub async fn run(cmd: PaneCmd) -> Result<()> {
                     }
                 }
             }
-            let own = env(ws_app::ENV_PANE);
+            let own = env_nonempty(ws_app::ENV_PANE);
             let own_terminal = own.as_deref().and_then(|p| doc.pane(p)).and_then(|(_, _, p)| p.terminal.clone());
             // The pane this runs in last: closing it ends this process too.
-            ids.sort_by_key(|id| own.as_deref() == Some(id.as_str()));
-            ids.dedup();
+            sort_dedup_last(&mut ids, own.as_deref());
             // The pane's terminal from the document, and any live one labelled
             // with the pane (in case the document never got to record it).
             let mut terms: Vec<String> = ids.iter().filter_map(|id| doc.pane(id).and_then(|(_, _, p)| p.terminal.clone())).collect();
@@ -148,8 +159,7 @@ pub async fn run(cmd: PaneCmd) -> Result<()> {
                     terms.extend(list.terminals.into_iter().map(|t| t.address));
                 }
             }
-            terms.sort_by_key(|a| own_terminal.as_deref() == Some(a.as_str()));
-            terms.dedup();
+            sort_dedup_last(&mut terms, own_terminal.as_deref());
             if !ids.is_empty() {
                 let ops: Vec<WsOp> = ids.iter().map(|id| WsOp::ClosePane { pane: id.clone() }).collect();
                 workspace::update(&hc, &ops).await.map_err(anyhow::Error::msg)?;
@@ -160,16 +170,12 @@ pub async fn run(cmd: PaneCmd) -> Result<()> {
             }
         }
         PaneCmd::HideOthers { pane } => {
-            let target = pane
-                .or_else(|| env(ws_app::ENV_PANE))
-                .ok_or_else(|| anyhow::anyhow!("not inside a Hiero pane (no ${}): pass --pane ID", ws_app::ENV_PANE))?;
+            let target = target_pane(pane)?;
             workspace::update(&hc, &[WsOp::HideOthers { pane: target }]).await.map_err(anyhow::Error::msg)?;
             println!("ok");
         }
         PaneCmd::Unhide { pane, mine } => {
-            let target = pane
-                .or_else(|| env(ws_app::ENV_PANE))
-                .ok_or_else(|| anyhow::anyhow!("not inside a Hiero pane (no ${}): pass --pane ID", ws_app::ENV_PANE))?;
+            let target = target_pane(pane)?;
             let (_, tab, _) = doc.pane(&target).ok_or_else(|| anyhow::anyhow!("no pane {target}"))?;
             if tab.hidden.is_empty() || (mine && tab.hidden_by.as_deref() != Some(target.as_str())) {
                 println!("nothing hidden");
@@ -178,68 +184,69 @@ pub async fn run(cmd: PaneCmd) -> Result<()> {
                 println!("ok");
             }
         }
-        PaneCmd::Layout { pane, restore } => {
-            let target = pane
-                .or_else(|| env(ws_app::ENV_PANE))
-                .ok_or_else(|| anyhow::anyhow!("not inside a Hiero pane (no ${}): pass --pane ID", ws_app::ENV_PANE))?;
-            match restore {
-                None => {
-                    let (_, tab, _) = doc.pane(&target).ok_or_else(|| anyhow::anyhow!("no pane {target}"))?;
-                    println!("{}", serde_json::json!({ "tab": tab.id, "layout": tab.layout }));
-                }
-                Some(json) => {
-                    #[derive(serde::Deserialize)]
-                    struct Saved {
-                        tab: String,
-                        layout: workspace::Layout,
-                    }
-                    let saved: Saved = serde_json::from_str(&json).map_err(|e| anyhow::anyhow!("not a saved layout: {e}"))?;
-                    // A hidden pane comes back only while its program still runs;
-                    // one you ended meanwhile stays gone.
-                    let mut layout = saved.layout;
-                    for p in layout.panes().into_iter().cloned().collect::<Vec<_>>() {
-                        if doc.pane(&p.id).is_some() {
-                            continue;
-                        }
-                        let live = match &p.terminal {
-                            Some(addr) => hc.get(addr).await.is_ok_and(|t| t.state == hc_client::TerminalState::Live),
-                            None => false,
-                        };
-                        if !live {
-                            layout = workspace::without_pane(&layout, &p.id);
-                        }
-                    }
-                    // Panes added to the tab since go next to the saved layout, so
-                    // it comes back and nothing is lost: across its own direction
-                    // (a split of the same direction would merge and lose its sizes).
-                    let extra: Vec<workspace::Layout> = doc
-                        .tab(&saved.tab)
-                        .map(|(_, t)| t.layout.panes().into_iter().filter(|p| layout.find(&p.id).is_none()).cloned().collect::<Vec<_>>())
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(workspace::Layout::Pane)
-                        .collect();
-                    let added = extra.len();
-                    if added > 0 {
-                        let dir = match &layout {
-                            workspace::Layout::Split { dir: workspace::Dir::Horizontal, .. } => workspace::Dir::Vertical,
-                            _ => workspace::Dir::Horizontal,
-                        };
-                        let mut sizes = vec![3 * added as u16];
-                        sizes.extend(std::iter::repeat_n(1, added));
-                        let mut children = vec![layout];
-                        children.extend(extra);
-                        layout = workspace::Layout::Split { dir, children, sizes };
-                    }
-                    workspace::update(&hc, &[WsOp::SetLayout { tab: saved.tab, layout }]).await.map_err(anyhow::Error::msg)?;
-                    if added > 0 {
-                        println!("ok, {added} pane(s) added meanwhile kept beside it");
-                    } else {
-                        println!("ok");
-                    }
-                }
+        PaneCmd::Layout { pane, restore } => match restore {
+            None => {
+                let target = target_pane(pane)?;
+                let (_, tab, _) = doc.pane(&target).ok_or_else(|| anyhow::anyhow!("no pane {target}"))?;
+                println!("{}", serde_json::json!({ "tab": tab.id, "layout": tab.layout }));
             }
+            Some(json) => restore_layout(&hc, &doc, &json).await?,
+        },
+    }
+    Ok(())
+}
+
+async fn restore_layout(hc: &Client, doc: &workspace::WsDoc, json: &str) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Saved {
+        tab: String,
+        layout: workspace::Layout,
+    }
+    let saved: Saved = serde_json::from_str(json).map_err(|e| anyhow::anyhow!("not a saved layout: {e}"))?;
+    // A hidden pane comes back only while its program still runs;
+    // one you ended meanwhile stays gone.
+    let mut layout = saved.layout;
+    for p in layout.panes().into_iter().cloned().collect::<Vec<_>>() {
+        if doc.pane(&p.id).is_some() {
+            continue;
         }
+        let live = match &p.terminal {
+            Some(addr) => hc.get(addr).await.is_ok_and(|t| t.state == hc_client::TerminalState::Live),
+            None => false,
+        };
+        if !live {
+            layout = workspace::without_pane(&layout, &p.id);
+        }
+    }
+    // Panes added to the tab since go next to the saved layout, so
+    // it comes back and nothing is lost: across its own direction
+    // (a split of the same direction would merge and lose its sizes).
+    let extra: Vec<workspace::Layout> = doc
+        .tab(&saved.tab)
+        .map(|(_, t)| t.layout.panes().into_iter().filter(|p| layout.find(&p.id).is_none()).cloned().collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .map(workspace::Layout::Pane)
+        .collect();
+    let added = extra.len();
+    if added > 0 {
+        let dir = match &layout {
+            workspace::Layout::Split { dir: workspace::Dir::Horizontal, .. } => workspace::Dir::Vertical,
+            _ => workspace::Dir::Horizontal,
+        };
+        let mut sizes = vec![3 * added as u16];
+        sizes.extend(std::iter::repeat_n(1, added));
+        let mut children = vec![layout];
+        children.extend(extra);
+        layout = workspace::Layout::Split { dir, children, sizes };
+    }
+    workspace::update(hc, &[workspace::WsOp::SetLayout { tab: saved.tab, layout }])
+        .await
+        .map_err(anyhow::Error::msg)?;
+    if added > 0 {
+        println!("ok, {added} pane(s) added meanwhile kept beside it");
+    } else {
+        println!("ok");
     }
     Ok(())
 }
@@ -312,7 +319,14 @@ fn write_utf8(out: &mut impl std::io::Write, pending: &mut Vec<u8>) -> std::io::
 
 #[cfg(test)]
 mod tests {
-    use super::write_utf8;
+    use super::{sort_dedup_last, write_utf8};
+
+    #[test]
+    fn sort_dedup_last_removes_non_adjacent_duplicates_and_keeps_own_last() {
+        let mut ids: Vec<String> = ["n2", "n1", "n3", "n2", "n1"].into_iter().map(String::from).collect();
+        sort_dedup_last(&mut ids, Some("n1"));
+        assert_eq!(ids, vec!["n2", "n3", "n1"]);
+    }
 
     #[test]
     fn write_utf8_keeps_a_cut_character_and_replaces_bad_bytes() {

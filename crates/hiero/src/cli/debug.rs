@@ -148,7 +148,6 @@ pub async fn run(cmd: Debug) -> Result<()> {
     Ok(())
 }
 
-/// Print each key event as crossterm sees it, and whether it is the prefix.
 /// Records what Hiero's emulator (vt100) could not interpret.
 #[derive(Default)]
 struct Unhandled(std::collections::BTreeMap<String, usize>);
@@ -199,12 +198,13 @@ async fn vtcompare(terminal: &str, secs: u64, dump: Option<std::path::PathBuf>) 
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(end) => break,
-            msg = stream.recv() => match msg {
+            msg = stream.next() => match msg {
                 StreamMsg::Data(bytes) => {
                     if dump.is_some() {
                         raw.extend_from_slice(&bytes);
                     }
-                    parser.process(&bytes)
+                    parser.process(&bytes);
+                    stream.credit(bytes.len()).await;
                 }
                 StreamMsg::Closed(_) => break,
                 StreamMsg::Resize { .. } => {}
@@ -248,6 +248,7 @@ async fn vtcompare(terminal: &str, secs: u64, dump: Option<std::path::PathBuf>) 
     Ok(())
 }
 
+/// Print each key event as crossterm sees it, and whether it is the prefix.
 fn debug_keys() -> Result<()> {
     use crossterm::event::{Event, KeyCode, read};
     let prefix = config::get().prefix();
@@ -290,7 +291,10 @@ fn unescape(s: &str) -> Vec<u8> {
                 b't' => out.push(b'\t'),
                 b'e' => out.push(0x1b),
                 b'x' if i + 2 < b.len() => {
-                    if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                    if let Some(v) = std::str::from_utf8(&b[i + 1..i + 3])
+                        .ok()
+                        .and_then(|h| u8::from_str_radix(h, 16).ok())
+                    {
                         out.push(v);
                     }
                     i += 2;
@@ -334,5 +338,18 @@ fn summarize(d: &hc_client::EventData) -> String {
         Foreground(None) => "fg       -".into(),
         Doc { name, version } => format!("doc      {name} v{version}"),
         Unknown { kind, .. } => format!("{kind} (unknown)"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unescape;
+
+    #[test]
+    fn unescape_handles_hex_and_multibyte_after_backslash_x() {
+        assert_eq!(unescape(r"a\x1bb\r\n"), b"a\x1bb\r\n");
+        // Must not panic when a multi-byte UTF-8 char follows \x.
+        assert_eq!(unescape(r"\xéok"), b"ok");
+        assert_eq!(unescape(r"\x─ok"), &[0x80, b'o', b'k']);
     }
 }
