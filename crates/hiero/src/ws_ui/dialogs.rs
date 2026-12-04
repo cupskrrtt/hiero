@@ -12,7 +12,19 @@ use ratatui::widgets::{Paragraph, Wrap};
 
 pub(super) fn draw_confirm(f: &mut Frame, area: Rect, kind: &ConfirmKind, message: &str, theme: &Theme) {
     let (title, border_color, actions): (&str, ratatui::style::Color, &[(&str, &str, bool)]) = match kind {
-        ConfirmKind::Delete(_) => ("delete", theme.error, &[("y", "kill & delete", true), ("k", "keep running", false), ("n", "cancel", false)]),
+        ConfirmKind::Delete { worktree: Some(_), .. } => (
+            "delete",
+            theme.error,
+            &[
+                ("y", "kill & delete", true),
+                ("w", "delete + remove worktree", true),
+                ("k", "keep running", false),
+                ("n", "cancel", false),
+            ],
+        ),
+        ConfirmKind::Delete { worktree: None, .. } => {
+            ("delete", theme.error, &[("y", "kill & delete", true), ("k", "keep running", false), ("n", "cancel", false)])
+        }
         ConfirmKind::ClosePane(_) => ("close pane", theme.error, &[("y", "close", true), ("n", "cancel", false)]),
         ConfirmKind::CloseTab(_) => ("close tab", theme.error, &[("y", "close tab", true), ("n", "cancel", false)]),
         ConfirmKind::RestartEnv(_) => ("restart terminals", theme.warning, &[("y", "restart", false), ("n", "cancel", false)]),
@@ -56,8 +68,11 @@ pub(super) fn draw_form(f: &mut Frame, form: &Form, area: Rect, theme: &Theme) {
     let w = 68u16.min(area.width.saturating_sub(2)).max(36);
     let h = (body_h + 2).min(area.height.saturating_sub(2).max(area.height.min(3)));
     let focus_is_dir = form.fields.get(form.focus).is_some_and(|fl| fl.is_dir);
+    let focus_is_toggle = form.fields.get(form.focus).is_some_and(|fl| fl.toggle.is_some());
     let hint = if multiline {
         " KEY=VALUE · ^s save · esc cancel "
+    } else if focus_is_toggle {
+        " space toggle · tab next · enter ok · esc cancel "
     } else if focus_is_dir {
         " ^n complete · tab next · enter ok · esc cancel "
     } else if form.fields.len() > 1 {
@@ -86,7 +101,18 @@ pub(super) fn draw_form(f: &mut Frame, form: &Form, area: Rect, theme: &Theme) {
         }
         let style = if focused { Style::new().bold() } else { theme.muted_style() };
         f.render_widget(Paragraph::new(field.label).style(style), label);
-        if field.input.multiline {
+        if let Some(checked) = field.toggle {
+            let box_str = if checked { "[x] " } else { "[ ] " };
+            let box_style = if checked { Style::new().fg(theme.accent).bold() } else { theme.muted_style() };
+            let desc_style = if focused { Style::new().fg(theme.text) } else { theme.muted_style() };
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(box_str, box_style),
+                    Span::styled(field.placeholder, desc_style),
+                ])),
+                input,
+            );
+        } else if field.input.multiline {
             draw_multiline(f, input, &field.input, field.placeholder, focused, theme);
         } else if field.is_dir && !field.input.value().trim().is_empty() && input.width >= 4 {
             let [field_area, status_area] = Layout::horizontal([Constraint::Min(1), Constraint::Length(2)]).areas(input);

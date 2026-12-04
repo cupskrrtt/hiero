@@ -135,6 +135,7 @@ impl WsApp {
             self.recover_lost(false);
             self.sweep_orphans(Instant::now());
             self.save_cwds();
+            self.refresh_inbox_preview();
         }
     }
 

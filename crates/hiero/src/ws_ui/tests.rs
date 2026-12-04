@@ -22,6 +22,7 @@ fn sample_app() -> WsApp {
                 name: "frontend".into(),
                 folder: "/tmp".into(),
                 active_tab: 0,
+                worktree: None,
                 extra: Default::default(),
                 tabs: vec![
                     Tab {
@@ -113,7 +114,7 @@ fn confirm_dialog_and_theme_picker_and_tab_overflow_render() {
 
     // Structured confirm dialog shows keycap actions.
     app.dialog = Some(Dialog::Confirm {
-        kind: ConfirmKind::Delete("w1".into()),
+        kind: ConfirmKind::Delete { id: "w1".into(), worktree: None },
         message: "Delete workspace \"frontend\"?".into(),
     });
     let lines = render_lines(&app, &theme);
@@ -155,7 +156,7 @@ fn dialogs_do_not_panic_on_narrow_terminal() {
     let mut term = Terminal::new(TestBackend::new(20, 10)).unwrap();
 
     for dialog in [
-        Dialog::Confirm { kind: ConfirmKind::Delete("w1".into()), message: "Delete?".into() },
+        Dialog::Confirm { kind: ConfirmKind::Delete { id: "w1".into(), worktree: None }, message: "Delete?".into() },
         Dialog::Theme { index: 0, previous: None },
         Dialog::Help(0),
         Dialog::Form(Form {
@@ -165,6 +166,7 @@ fn dialogs_do_not_panic_on_narrow_terminal() {
                 label: "name",
                 placeholder: "",
                 is_dir: false,
+                toggle: None,
                 input: crate::widgets::TextInput::new("frontend"),
             }],
             focus: 0,
@@ -177,13 +179,14 @@ fn dialogs_do_not_panic_on_narrow_terminal() {
 }
 
 #[test]
-fn sidebar_hit_test_excludes_bottom_panes_drawer() {
+fn sidebar_hit_test_hits_bottom_panes_drawer_rows() {
     let mut app = sample_app();
     app.focus = Focus::Sidebar;
     app.set_screen(Rect::new(0, 0, 100, 15));
-    // With height 15, inner height is 13 (>= 9), so bottom 2 rows inside the card are `─ panes ─`.
-    // Clicking row 13 (inside the panes drawer) must return Hit::Nothing, not a project/workspace.
-    assert_eq!(app.hit_test(2, 13), Hit::Nothing);
+    // With height 15, inner height is 13 (>= 9), so row 12 is the `─ panes ─` header
+    // and row 13 is the first active pane row (`pn1`).
+    assert_eq!(app.hit_test(2, 12), Hit::Nothing);
+    assert_eq!(app.hit_test(2, 13), Hit::SidebarPane("pn1".into()));
     // Clicking row 1 (first inner row) hits project `p1`.
     assert_eq!(app.hit_test(2, 1), Hit::Sidebar("p1".into()));
 }
@@ -318,4 +321,56 @@ fn inbox_modal_and_pane_telemetry_render() {
     assert!(screen.contains("Agent Inbox"), "expected inbox title: {screen}");
     assert!(screen.contains("Do you want to run `cargo test`?"), "expected preview content: {screen}");
     assert!(screen.contains("approve/deny"), "expected inbox footer hints: {screen}");
+}
+
+#[test]
+fn renders_git_status_and_worktree_delete_and_attention_pill_hit() {
+    let mut app = sample_app();
+    app.git_info.insert("/tmp".into(), crate::git::GitInfo { branch: "feat/wt".into(), dirty: true });
+    let theme = Theme::default();
+
+    // Inflated sidebar shows workspace git branch + dirty marker.
+    let lines = render_lines(&app, &theme);
+    assert!(lines.iter().any(|l| l.contains("frontend") && l.contains("feat/wt*")), "{}", lines.join("\n"));
+
+    // Rail mode breadcrumb also shows git branch + dirty marker.
+    app.sidebar_rail = true;
+    app.focus = Focus::Workspace;
+    app.set_screen(Rect::new(0, 0, 100, 30));
+    let lines = render_lines(&app, &theme);
+    assert!(lines[0].contains("shosha › frontend  feat/wt*"), "{}", lines[0]);
+
+    // Top-right attention pill is hit-tested accurately and opens Agent Inbox on click.
+    let mut doc = app.doc.clone();
+    crate::workspace::apply(&mut doc, &crate::workspace::WsOp::SetTerminal { pane: "pn1".into(), terminal: Some("t1".into()) }).unwrap();
+    app.on_doc(doc);
+    let mut t: hc_client::Terminal = serde_json::from_value(serde_json::json!({
+        "address": "t1",
+        "state": "live",
+        "status": { "state": "blocked", "kind": "permission", "msg": "ok?" }
+    }))
+    .unwrap();
+    t.reported = true;
+    app.set.reset(1, vec![t]);
+    let (from, w) = attention_pill_span(&app).expect("attention pill visible");
+    let tabs_x = areas(app.screen_rect(), false, app.sidebar_cols()).tabs.x;
+    assert_eq!(app.hit_test(tabs_x + from + w / 2, 0), Hit::AttentionPill);
+    app.on_mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: tabs_x + from + w / 2,
+        row: 0,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    });
+    assert!(matches!(app.dialog, Some(Dialog::Inbox(_))));
+
+    // Worktree delete dialog renders `[w] delete + remove worktree`.
+    app.dialog = Some(Dialog::Confirm {
+        kind: ConfirmKind::Delete {
+            id: "w1".into(),
+            worktree: Some(crate::workspace::Worktree { repo: "/repo".into(), branch: "feat/wt".into() }),
+        },
+        message: "Delete workspace \"frontend\"?".into(),
+    });
+    let screen = render_lines(&app, &theme).join("\n");
+    assert!(screen.contains("[w] delete + remove worktree"), "{screen}");
 }

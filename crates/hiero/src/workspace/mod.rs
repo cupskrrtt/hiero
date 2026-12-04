@@ -125,6 +125,15 @@ impl Tab {
     }
 }
 
+/// Metadata for a workspace backed by a git worktree Hiero created.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Worktree {
+    /// Canonical root of the parent git repository.
+    pub repo: String,
+    /// Branch checked out for this worktree.
+    pub branch: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Workspace {
     pub id: String,
@@ -136,6 +145,9 @@ pub struct Workspace {
     pub tabs: Vec<Tab>,
     #[serde(default)]
     pub active_tab: usize,
+    /// Present when Hiero created a git worktree for this workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<Worktree>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }

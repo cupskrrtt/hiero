@@ -1,6 +1,7 @@
 mod cli;
 mod config;
 mod copy;
+mod git;
 mod keys;
 mod notify;
 mod paths;

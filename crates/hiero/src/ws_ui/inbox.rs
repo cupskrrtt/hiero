@@ -54,7 +54,7 @@ pub(super) fn draw_inbox(f: &mut Frame, app: &WsApp, inbox: &InboxState, area: R
 
     draw_inbox_list(f, &entries, cursor, inbox.show_all, app.anim_frame, now_ms(), list_area, theme);
     draw_inbox_preview(f, selected, inbox, app.anim_frame, preview_area, theme);
-    draw_inbox_footer(f, inbox, footer, theme);
+    draw_inbox_footer(f, inbox, selected.is_some_and(|e| e.location.is_none()), footer, theme);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -247,7 +247,7 @@ fn draw_inbox_preview(
     }
 }
 
-fn draw_inbox_footer(f: &mut Frame, inbox: &InboxState, area: Rect, theme: &Theme) {
+fn draw_inbox_footer(f: &mut Frame, inbox: &InboxState, is_unmanaged: bool, area: Rect, theme: &Theme) {
     if let Some(reply) = &inbox.reply {
         let [lbl, inp, hint] = Layout::horizontal([
             Constraint::Length(9),
@@ -266,7 +266,11 @@ fn draw_inbox_footer(f: &mut Frame, inbox: &InboxState, area: Rect, theme: &Them
         f.render_widget(Paragraph::new(Span::styled(format!(" {icon} {msg}"), Style::new().fg(color))), area);
     } else {
         let mut hints = Vec::new();
-        push_hint(&mut hints, "enter", "jump", theme);
+        if is_unmanaged {
+            push_hint(&mut hints, "p/t", "adopt", theme);
+        } else {
+            push_hint(&mut hints, "enter", "jump", theme);
+        }
         push_hint(&mut hints, "y/n", "approve/deny", theme);
         push_hint(&mut hints, "s", "reply", theme);
         push_hint(&mut hints, "^c", "interrupt", theme);

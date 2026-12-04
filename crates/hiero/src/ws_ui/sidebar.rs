@@ -69,6 +69,24 @@ pub fn sidebar_list_rect(app: &WsApp, area: Rect) -> Rect {
     }
 }
 
+/// Clickable pane rows inside the bottom `─ panes ─` drawer of an inflated sidebar.
+pub fn sidebar_panes_rect(app: &WsApp, area: Rect) -> Rect {
+    if area.width <= RAIL_W || area.width < 4 || area.height < 3 {
+        return Rect::default();
+    }
+    let inner = Rect::new(
+        area.x.saturating_add(1),
+        area.y.saturating_add(1),
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(2),
+    );
+    let ph = pane_section_h(app, inner.height);
+    if ph < 2 {
+        return Rect::default();
+    }
+    Rect::new(inner.x, inner.y + inner.height.saturating_sub(ph) + 1, inner.width, ph - 1)
+}
+
 /// The first row shown: the list scrolls just enough to keep the cursor in view.
 pub fn sidebar_top(cursor: usize, height: usize) -> usize {
     (cursor + 1).saturating_sub(height)
@@ -263,7 +281,20 @@ pub(super) fn draw_sidebar(f: &mut Frame, app: &WsApp, area: Rect, theme: &Theme
                 let branch = if is_last { " └ " } else { " ├ " };
                 let mark = if open { Span::styled("▎", Style::new().fg(theme.accent)) } else { Span::raw(" ") };
                 // 3 (branch) + 1 (mark) + 1 (dot) + 1 (space) = 6 cols prefix
-                let name_text = truncate_end(&w.name, max_w.saturating_sub(6));
+                let content_w = max_w.saturating_sub(6);
+                let git_badge = app.ws_git(id).and_then(|g| {
+                    let name_w = Span::raw(w.name.as_str()).width();
+                    let min_name = name_w.min(10);
+                    let avail = content_w.saturating_sub(min_name + 1); // 1 space gap
+                    if avail < 3 {
+                        return None;
+                    }
+                    let b = truncate_end(&g.branch, avail.saturating_sub(usize::from(g.dirty)).min(14));
+                    let total = 1 + Span::raw(b.as_str()).width() + usize::from(g.dirty);
+                    Some((b, g.dirty, total))
+                });
+                let name_budget = content_w.saturating_sub(git_badge.as_ref().map_or(0, |(_, _, tw)| *tw));
+                let name_text = truncate_end(&w.name, name_budget);
                 let name = if open {
                     Span::styled(name_text, Style::new().fg(theme.text).bold())
                 } else if is_cursor {
@@ -272,16 +303,20 @@ pub(super) fn draw_sidebar(f: &mut Frame, app: &WsApp, area: Rect, theme: &Theme
                     Span::styled(name_text, theme.muted_style())
                 };
                 let bg = open.then_some(theme.bar_bg);
-                (
-                    Line::from(vec![
-                        Span::styled(branch, Style::new().fg(theme.border)),
-                        mark,
-                        dot(app.ws_status(id), app.anim_frame, theme),
-                        Span::raw(" "),
-                        name,
-                    ]),
-                    bg,
-                )
+                let mut spans = vec![
+                    Span::styled(branch, Style::new().fg(theme.border)),
+                    mark,
+                    dot(app.ws_status(id), app.anim_frame, theme),
+                    Span::raw(" "),
+                    name,
+                ];
+                if let Some((b, dirty, _)) = git_badge {
+                    spans.push(Span::styled(format!(" {b}"), theme.muted_style()));
+                    if dirty {
+                        spans.push(Span::styled("*", Style::new().fg(theme.warning).bold()));
+                    }
+                }
+                (Line::from(spans), bg)
             }
         };
         let style = if is_cursor {

@@ -9,7 +9,7 @@ mod sidebar;
 mod tests;
 
 pub use dialogs::help_lines;
-pub use sidebar::{SidebarEntry, sidebar_cursor, sidebar_entries, sidebar_list_rect, sidebar_top};
+pub use sidebar::{SidebarEntry, sidebar_cursor, sidebar_entries, sidebar_list_rect, sidebar_panes_rect, sidebar_top};
 
 use crate::theme::Theme;
 use crate::widgets::{dim_backdrop, draw_input};
@@ -70,13 +70,22 @@ fn tab_shows_dot(s: WsStatus) -> bool {
     matches!(s, WsStatus::Attention | WsStatus::Working | WsStatus::Done)
 }
 
+/// Compact formatted branch label (truncated to 18 cols) and dirty flag for the open workspace.
+fn open_git_label(app: &WsApp) -> Option<(String, bool)> {
+    let g = app.open.as_deref().and_then(|id| app.ws_git(id))?;
+    Some((truncate_end(&g.branch, 18), g.dirty))
+}
+
 /// Width of the left breadcrumb in the tab bar (shown when sidebar is hidden or in compact rail mode).
 fn breadcrumb_width(app: &WsApp) -> u16 {
     if app.sidebar_cols() > RAIL_W {
         return 0;
     }
     let Some((p, w)) = app.open_names() else { return 0 };
-    Span::raw(format!(" {p} › {w}  │")).width() as u16
+    let git_w = open_git_label(app)
+        .map(|(b, dirty)| Span::raw(format!("  {b}{}", if dirty { "*" } else { "" })).width())
+        .unwrap_or(0);
+    (Span::raw(format!(" {p} › {w}")).width() + git_w + Span::raw("  │").width()) as u16
 }
 
 /// The label width of one tab cell (matching [`draw_tabs`]).
@@ -124,6 +133,23 @@ fn tab_right_spans(app: &WsApp, active: &crate::workspace::Tab, theme: &Theme) -
 /// Display width of the right-side cockpit ticker (matching [`tab_right_spans`]).
 fn tab_right_width(app: &WsApp, active: &crate::workspace::Tab) -> u16 {
     tab_right_spans(app, active, &Theme::default()).iter().map(|s| s.width() as u16).sum()
+}
+
+/// Column range `(start, width)` of the top-right `◐ project › ws` attention pill,
+/// relative to the tabs bar's left edge, for mouse hit-testing.
+pub fn attention_pill_span(app: &WsApp) -> Option<(u16, u16)> {
+    let (_, active) = app.active()?;
+    let (p, w, extra) = app.attention_summary()?;
+    let bar_w = areas(app.screen_rect(), app.disconnected.is_some(), app.sidebar_cols()).tabs.width;
+    let rw = tab_right_width(app, active);
+    if rw > bar_w {
+        return None;
+    }
+    let (working, _, _) = app.status_counts();
+    let spin_w = if working > 0 { Span::raw(format!(" ⠋ {working} ")).width() as u16 } else { 0 };
+    let more = if extra > 0 { format!(" +{extra}") } else { String::new() };
+    let pill_w = Span::raw(format!(" ◐ {p} › {w}{more} ")).width() as u16;
+    Some((bar_w - rw + spin_w, pill_w))
 }
 
 /// Which slice `start..end` of tabs fits in the tab strip, keeping the active tab visible.
@@ -385,6 +411,12 @@ fn draw_tabs(f: &mut Frame, app: &WsApp, area: Rect, theme: &Theme) {
     {
         spans.push(Span::styled(format!(" {proj} › "), theme.bar_muted()));
         spans.push(Span::styled(ws.to_string(), Style::new().fg(theme.text).bg(theme.bar_bg).bold()));
+        if let Some((branch, dirty)) = open_git_label(app) {
+            spans.push(Span::styled(format!("  {branch}"), theme.bar_muted()));
+            if dirty {
+                spans.push(Span::styled("*", Style::new().fg(theme.warning).bg(theme.bar_bg).bold()));
+            }
+        }
         spans.push(Span::styled("  │", Style::new().fg(theme.border).bg(theme.bar_bg)));
     }
     spans.push(Span::styled(" ", theme.bar_style()));

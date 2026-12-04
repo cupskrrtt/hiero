@@ -39,8 +39,10 @@ impl WsApp {
         let to_pane = self.focus == Focus::Workspace && !self.armed && self.copy.is_none() && self.pane_live();
         match &mut self.dialog {
             Some(Dialog::Form(f)) => {
-                f.fields[f.focus].input.insert_str(text);
-                f.error = None;
+                if f.fields[f.focus].toggle.is_none() {
+                    f.fields[f.focus].input.insert_str(text);
+                    f.error = None;
+                }
                 None
             }
             Some(Dialog::Inbox(inbox)) => {

@@ -159,6 +159,51 @@ impl WsApp {
         out
     }
 
+    /// Re-fetch the selected terminal's preview on the 1s tick while Inbox is open,
+    /// without clearing the existing text so there is no flicker.
+    pub(super) fn refresh_inbox_preview(&mut self) {
+        let Some(Dialog::Inbox(inbox)) = &self.dialog else { return };
+        let entries = self.inbox_entries(inbox.show_all);
+        let addr = entries
+            .get(inbox.cursor.min(entries.len().saturating_sub(1)))
+            .map(|e| e.addr.clone());
+        if let Some(addr) = addr {
+            if let Some(Dialog::Inbox(inbox)) = &mut self.dialog {
+                inbox.preview_addr = Some(addr.clone());
+            }
+            self.actions.push(Action::ReadPreview { addr, lines: 24 });
+        }
+    }
+
+    /// Adopt an unmanaged/child `herdr-core` terminal into a new split or tab of the active workspace.
+    fn adopt_terminal(&mut self, entry: &InboxEntry, as_tab: bool) -> Result<(), String> {
+        if entry.location.is_some() {
+            return Err(format!("{} is already attached to a Hiero pane", entry.addr));
+        }
+        let Some((w, _)) = self.active() else {
+            return Err("open a workspace first".into());
+        };
+        let ws_id = w.id.clone();
+        let pane_id = new_id("n");
+        let mut ops = if as_tab {
+            let tab_name = Self::free_tab_name(w, &entry.pane_label);
+            vec![WsOp::AddTab { workspace: ws_id, id: new_id("t"), name: tab_name, pane_id: pane_id.clone() }]
+        } else {
+            let Some(focused) = self.focused_pane() else {
+                return Err("open a workspace first".into());
+            };
+            vec![WsOp::SplitPane { pane: focused, dir: Dir::Horizontal, new_id: pane_id.clone() }]
+        };
+        if !entry.pane_label.trim().is_empty() {
+            ops.push(WsOp::RenamePane { pane: pane_id.clone(), name: Some(entry.pane_label.clone()) });
+        }
+        ops.push(WsOp::SetTerminal { pane: pane_id, terminal: Some(entry.addr.clone()) });
+        self.focus = Focus::Workspace;
+        self.zoom = None;
+        self.edit_all(ops);
+        Ok(())
+    }
+
     /// Receive a terminal preview fetch result for the Agent Inbox.
     pub fn on_preview(&mut self, addr: &str, result: Result<String, String>) {
         if let Some(Dialog::Inbox(inbox)) = &mut self.dialog
@@ -248,7 +293,16 @@ impl WsApp {
                         self.jump_to_pane(ws_id, *tab_idx, pane_id);
                         keep_open = false;
                     } else {
-                        inbox.note = Some((format!("{} is not attached to a Hiero pane", e.addr), true));
+                        inbox.note = Some((format!("{} is unmanaged — press p (split) or t (tab) to adopt", e.addr), true));
+                    }
+                }
+            }
+            KeyCode::Char('p' | 't') => {
+                if let Some(e) = selected {
+                    let as_tab = k.code == KeyCode::Char('t');
+                    match self.adopt_terminal(e, as_tab) {
+                        Ok(()) => keep_open = false,
+                        Err(msg) => inbox.note = Some((msg, true)),
                     }
                 }
             }

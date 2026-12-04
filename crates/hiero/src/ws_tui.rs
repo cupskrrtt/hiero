@@ -134,6 +134,8 @@ enum Msg {
     Opened { pane: String, attempt: u64, addr: String, cols: u16, rows: u16, result: Result<Box<AttachStream>, String> },
     Preview { addr: String, result: Result<String, String> },
     AgentAction { addr: String, what: &'static str, result: Result<(), String> },
+    GitStatus(HashMap<String, crate::git::GitInfo>),
+    Flash { msg: String, error: bool },
 }
 
 /// What the event loop asks a pane's task to do with its stream.
@@ -245,10 +247,15 @@ async fn event_loop(
     config_error: Option<String>,
 ) -> Result<()> {
     let saved = config::load_ui_state();
-    let mut theme = config::get().theme();
+    let (mut theme, active_theme, theme_override) = match saved.theme_preset.as_deref().and_then(|p| Theme::preset(p).ok().map(|t| (t, p.to_string()))) {
+        Some((t, name)) => (t, name.clone(), Some(name)),
+        None => (config::get().theme(), config::get().theme.preset.clone(), None),
+    };
     let mut app = WsApp::new(config::get().prefix(), saved.workspace);
-    app.active_theme = Some(config::get().theme.preset.clone());
-    app.sidebar_rail = true;
+    app.active_theme = Some(active_theme);
+    app.theme_override = theme_override;
+    app.sidebar_rail = saved.sidebar_rail.unwrap_or(true);
+    app.mute_active = config::get().notify.mute_active;
     app.set_sidebar(saved.sidebar_width, saved.sidebar_hidden);
     app.auto_restore = config::get().workspace.restore;
     app.scrollback = config::get().workspace.scrollback;
@@ -284,6 +291,10 @@ async fn event_loop(
     let mut last_rects: Vec<(String, Rect)> = Vec::new();
     let mut last_overlay = false;
     let mut was_dragging = false;
+    let mut last_open_ws: Option<String> = None;
+    let mut git_in_flight = false;
+    let mut git_refresh_due = false;
+    let mut git_ticks: u8 = 0;
     // When a visible pane entered DEC mode 2026 (synchronized output).
     let mut sync_since: Option<Instant> = None;
 
@@ -320,6 +331,26 @@ async fn event_loop(
                 }
             }
             last_focus = focused;
+        }
+
+        if app.open != last_open_ws {
+            last_open_ws = app.open.clone();
+            git_refresh_due = true;
+        }
+        if git_refresh_due && !git_in_flight {
+            let folders = app.git_folders();
+            git_refresh_due = false;
+            if !folders.is_empty() {
+                git_in_flight = true;
+                let tx = tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let map: HashMap<String, crate::git::GitInfo> = folders
+                        .into_iter()
+                        .filter_map(|f| crate::git::status(std::path::Path::new(&f)).map(|info| (f, info)))
+                        .collect();
+                    let _ = tx.send(Msg::GitStatus(map));
+                });
+            }
         }
 
         // Trigger a full terminal clear when panes move/switch, a border drag
@@ -429,6 +460,12 @@ async fn event_loop(
             }
             Some(msg) = rx.recv() => {
                 dirty = true;
+                if matches!(msg, Msg::Doc(Ok(_)) | Msg::Updated(Ok(_))) {
+                    git_refresh_due = true;
+                }
+                if matches!(msg, Msg::GitStatus(_)) {
+                    git_in_flight = false;
+                }
                 handle_msg(msg, &mut app, &mut client, &mut connecting, &mut next_connect, &tx, &out_tx, &mut handles);
             }
             Some(first) = out_rx.recv() => {
@@ -445,6 +482,10 @@ async fn event_loop(
             }
             _ = slow.tick() => {
                 app.on_tick(); // also lets a message in the bottom bar expire
+                git_ticks = git_ticks.wrapping_add(1);
+                if git_ticks.is_multiple_of(5) {
+                    git_refresh_due = true;
+                }
                 dirty = true;
             }
         }
@@ -456,6 +497,8 @@ async fn event_loop(
     state.workspace = app.open.clone();
     state.sidebar_width = Some(app.sidebar_w);
     state.sidebar_hidden = app.sidebar_hidden;
+    state.sidebar_rail = Some(app.sidebar_rail);
+    state.theme_preset = app.theme_override.clone();
     config::save_ui_state(&state);
     // Detach every stream cleanly; the programs keep running.
     let mut tasks = Vec::with_capacity(handles.len());
@@ -532,6 +575,83 @@ fn dispatch_actions(
                         if ok {
                             for a in kill {
                                 kill_and_remove(&c, &a).await;
+                            }
+                        }
+                    });
+                }
+                None => app.flash_error(NOT_CONNECTED),
+            },
+            Action::CreateWorktreeWorkspace { repo, folder, branch, mut ops } => match client {
+                Some(c) => {
+                    let (c, tx) = (c.clone(), tx.clone());
+                    tokio::spawn(async move {
+                        let (r, f, b) = (repo.clone(), folder.clone(), branch.clone());
+                        let created = tokio::task::spawn_blocking(move || {
+                            crate::git::create_worktree(std::path::Path::new(&r), std::path::Path::new(&f), &b)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                        let canonical = match created {
+                            Ok(p) => p,
+                            Err(e) => {
+                                let _ = tx.send(Msg::Updated(Err(e)));
+                                return;
+                            }
+                        };
+                        for op in &mut ops {
+                            if let WsOp::AddWorkspace { folder, .. } = op {
+                                *folder = canonical.clone();
+                            }
+                        }
+                        let res = workspace::update(&c, &ops).await;
+                        if res.is_err() {
+                            let (r, f, b) = (repo, canonical, branch);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = crate::git::remove_worktree(std::path::Path::new(&r), std::path::Path::new(&f), Some(&b));
+                            })
+                            .await;
+                        }
+                        let _ = tx.send(Msg::Updated(res));
+                    });
+                }
+                None => app.flash_error(NOT_CONNECTED),
+            },
+            Action::DeleteWorktreeWorkspace { ops, kill, repo, folder, branch } => match client {
+                Some(c) => {
+                    let (c, tx) = (c.clone(), tx.clone());
+                    tokio::spawn(async move {
+                        let (r, f, b) = (repo.clone(), folder.clone(), branch.clone());
+                        let check = tokio::task::spawn_blocking(move || {
+                            crate::git::check_removable(std::path::Path::new(&r), std::path::Path::new(&f), Some(&b))
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                        if let Err(e) = check {
+                            let _ = tx.send(Msg::Flash { msg: e, error: true });
+                            return;
+                        }
+                        // End terminals first so shells release directory handles on Windows before `git worktree remove`.
+                        for a in kill {
+                            kill_and_remove(&c, &a).await;
+                        }
+                        let res = workspace::update(&c, &ops).await;
+                        let ok = res.is_ok();
+                        let _ = tx.send(Msg::Updated(res));
+                        if ok {
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            let (r, f, b) = (repo, folder, branch.clone());
+                            let removed = tokio::task::spawn_blocking(move || {
+                                crate::git::remove_worktree(std::path::Path::new(&r), std::path::Path::new(&f), Some(&b))
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()));
+                            match removed {
+                                Ok(()) => {
+                                    let _ = tx.send(Msg::Flash { msg: format!("removed worktree ({branch})"), error: false });
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(Msg::Flash { msg: format!("workspace deleted, but {e}"), error: true });
+                                }
                             }
                         }
                     });
@@ -678,6 +798,14 @@ fn handle_msg(
         },
         Msg::Preview { addr, result } => app.on_preview(&addr, result),
         Msg::AgentAction { addr, what, result } => app.on_agent_action(&addr, what, result),
+        Msg::GitStatus(map) => app.git_info = map,
+        Msg::Flash { msg, error } => {
+            if error {
+                app.flash_error(&msg);
+            } else {
+                app.flash_info(&msg);
+            }
+        }
     }
 }
 

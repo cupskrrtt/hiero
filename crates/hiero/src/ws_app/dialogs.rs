@@ -6,15 +6,19 @@ impl WsApp {
     // ---- dialogs ----------------------------------------------------------------
 
     pub(super) fn field(label: &'static str, text: impl Into<String>) -> Field {
-        Field { label, placeholder: "", is_dir: false, input: TextInput::new(text) }
+        Field { label, placeholder: "", is_dir: false, toggle: None, input: TextInput::new(text) }
     }
 
     pub(super) fn field_hint(label: &'static str, placeholder: &'static str, text: impl Into<String>) -> Field {
-        Field { label, placeholder, is_dir: false, input: TextInput::new(text) }
+        Field { label, placeholder, is_dir: false, toggle: None, input: TextInput::new(text) }
     }
 
     pub(super) fn field_dir(label: &'static str, placeholder: &'static str, text: impl Into<String>) -> Field {
-        Field { label, placeholder, is_dir: true, input: TextInput::new(text) }
+        Field { label, placeholder, is_dir: true, toggle: None, input: TextInput::new(text) }
+    }
+
+    pub(super) fn field_toggle(label: &'static str, desc: &'static str, on: bool) -> Field {
+        Field { label, placeholder: desc, is_dir: false, toggle: Some(on), input: TextInput::new("") }
     }
 
     pub fn add_project_form(&mut self) {
@@ -36,13 +40,22 @@ impl WsApp {
             return;
         };
         let (name, root) = self.doc.project(&pid).map(|p| (p.name.clone(), p.root.clone())).unwrap_or_default();
+        let git_root = crate::git::repo_root(std::path::Path::new(&root)).map(|p| p.to_string_lossy().into_owned());
+        let mut fields = vec![Self::field_hint("name", "e.g. frontend", "")];
+        if git_root.is_some() {
+            fields.push(Self::field_toggle("worktree", "create git worktree", false));
+        }
+        fields.push(Self::field_dir("folder", "workspace folder", root));
         self.dialog = Some(Dialog::Form(Form {
-            kind: FormKind::AddWorkspace { project: pid },
+            kind: FormKind::AddWorkspace {
+                project: pid,
+                git_root,
+                worktree: false,
+                auto_folder: true,
+                auto_branch: true,
+            },
             title: format!("new workspace in {name}"),
-            fields: vec![
-                Self::field_hint("name", "e.g. frontend", ""),
-                Self::field_dir("folder", "workspace folder", root),
-            ],
+            fields,
             focus: 0,
             error: None,
         }));
@@ -171,6 +184,7 @@ impl WsApp {
                 label: "env",
                 placeholder: "KEY=VALUE (one per line)",
                 is_dir: false,
+                toggle: None,
                 input: TextInput::multiline(workspace::env_text(&p.env)),
             }],
             focus: 0,
@@ -193,19 +207,26 @@ impl WsApp {
     }
 
     pub(super) fn delete_confirm(&mut self) {
-        let what = match self.selected() {
+        let (what, worktree) = match self.selected() {
             Some(Row::Project(id)) => {
                 let Some(p) = self.doc.project(&id) else { return };
-                format!("project \"{}\" and its {} workspace(s)", p.name, p.workspaces.len())
+                (format!("project \"{}\" and its {} workspace(s)", p.name, p.workspaces.len()), None)
             }
             Some(Row::Workspace(id)) => {
                 let Some((_, w)) = self.doc.workspace(&id) else { return };
-                format!("workspace \"{}\"", w.name)
+                let label = match &w.worktree {
+                    Some(wt) => format!("workspace \"{}\" (worktree branch \"{}\")", w.name, wt.branch),
+                    None => format!("workspace \"{}\"", w.name),
+                };
+                (label, w.worktree.clone())
             }
             None => return,
         };
         let message = format!("Delete {what}?\nEnd its terminals, or keep them running.");
-        self.dialog = Some(Dialog::Confirm { kind: ConfirmKind::Delete(self.sel.clone()), message });
+        self.dialog = Some(Dialog::Confirm {
+            kind: ConfirmKind::Delete { id: self.sel.clone(), worktree },
+            message,
+        });
     }
 
     pub(super) fn dialog_key(&mut self, k: KeyEvent) {
@@ -229,40 +250,66 @@ impl WsApp {
                     self.dialog = None;
                     self.confirmed(kind);
                 }
+                KeyCode::Char('w' | 'W') if matches!(kind, ConfirmKind::Delete { worktree: Some(_), .. }) => {
+                    let ConfirmKind::Delete { id, worktree: Some(wt) } = kind.clone() else { return };
+                    self.dialog = None;
+                    self.delete_worktree(id, wt);
+                }
                 // Only a delete has a third answer: keep the terminals.
-                KeyCode::Char('k' | 'K') if matches!(kind, ConfirmKind::Delete(_)) => {
-                    let ConfirmKind::Delete(id) = kind.clone() else { return };
+                KeyCode::Char('k' | 'K') if matches!(kind, ConfirmKind::Delete { .. }) => {
+                    let ConfirmKind::Delete { id, .. } = kind.clone() else { return };
                     self.dialog = None;
                     self.delete(id, false);
                 }
                 KeyCode::Char('n' | 'N') | KeyCode::Esc => self.dialog = None,
                 _ => {}
             },
-            Some(Dialog::Form(f)) => match k.code {
-                KeyCode::Esc => self.dialog = None,
-                // The way to save a form whose Enter adds a line.
-                KeyCode::Char('s') if k.modifiers.contains(KeyModifiers::CONTROL) => self.submit_form(),
-                KeyCode::Char('n') if k.modifiers.contains(KeyModifiers::CONTROL) && f.fields[f.focus].is_dir => {
-                    if let Some(done) = complete_dir(f.fields[f.focus].input.value()) {
-                        f.fields[f.focus].input = TextInput::new(done);
+            Some(Dialog::Form(f)) => {
+                let mut edited: Option<usize> = None;
+                match k.code {
+                    KeyCode::Esc => self.dialog = None,
+                    // The way to save a form whose Enter adds a line.
+                    KeyCode::Char('s') if k.modifiers.contains(KeyModifiers::CONTROL) => self.submit_form(),
+                    KeyCode::Char(' ') if f.fields[f.focus].toggle.is_some() => {
+                        edited = Some(f.focus);
                         f.error = None;
                     }
-                }
-                _ if f.fields[f.focus].input.multiline && !matches!(k.code, KeyCode::Tab | KeyCode::BackTab) => {
-                    if f.fields[f.focus].input.handle(k) {
-                        f.error = None;
+                    KeyCode::Char('n') if k.modifiers.contains(KeyModifiers::CONTROL) && f.fields[f.focus].is_dir => {
+                        if let Some(done) = complete_dir(f.fields[f.focus].input.value()) {
+                            f.fields[f.focus].input = TextInput::new(done);
+                            f.error = None;
+                            edited = Some(f.focus);
+                        }
+                    }
+                    _ if f.fields[f.focus].input.multiline && !matches!(k.code, KeyCode::Tab | KeyCode::BackTab) => {
+                        if f.fields[f.focus].input.handle(k) {
+                            f.error = None;
+                        }
+                    }
+                    KeyCode::Tab | KeyCode::Down => f.focus = (f.focus + 1) % f.fields.len(),
+                    KeyCode::BackTab | KeyCode::Up => f.focus = (f.focus + f.fields.len() - 1) % f.fields.len(),
+                    KeyCode::Enter if f.focus + 1 < f.fields.len() => f.focus += 1,
+                    KeyCode::Enter => self.submit_form(),
+                    _ if f.fields[f.focus].toggle.is_some() => {}
+                    _ => {
+                        if f.fields[f.focus].input.handle(k) {
+                            f.error = None;
+                            edited = Some(f.focus);
+                        }
                     }
                 }
-                KeyCode::Tab | KeyCode::Down => f.focus = (f.focus + 1) % f.fields.len(),
-                KeyCode::BackTab | KeyCode::Up => f.focus = (f.focus + f.fields.len() - 1) % f.fields.len(),
-                KeyCode::Enter if f.focus + 1 < f.fields.len() => f.focus += 1,
-                KeyCode::Enter => self.submit_form(),
-                _ => {
-                    if f.fields[f.focus].input.handle(k) {
-                        f.error = None;
-                    }
+                if let Some(idx) = edited
+                    && let Some(Dialog::Form(f)) = self.dialog.as_mut()
+                {
+                    let proj_root = match &f.kind {
+                        FormKind::AddWorkspace { project, .. } => {
+                            self.doc.project(project).map(|p| p.root.clone()).unwrap_or_default()
+                        }
+                        _ => String::new(),
+                    };
+                    sync_worktree_form(f, idx, &proj_root);
                 }
-            },
+            }
             Some(Dialog::Theme { index, previous }) => {
                 let presets = crate::theme::PRESETS;
                 match k.code {
@@ -276,9 +323,10 @@ impl WsApp {
                     KeyCode::Enter => {
                         let name = presets[*index].to_string();
                         self.active_theme = Some(name.clone());
+                        self.theme_override = Some(name.clone());
                         self.actions.push(Action::SetTheme(Some(name.clone())));
                         self.dialog = None;
-                        self.flash_info(&format!("theme: {name} (set [theme] preset = \"{name}\" in config.toml to keep)"));
+                        self.flash_info(&format!("theme: {name}"));
                     }
                     KeyCode::Esc | KeyCode::Char('q') => {
                         let prev = previous.clone();
@@ -306,7 +354,7 @@ impl WsApp {
     /// The answer was yes.
     pub(super) fn confirmed(&mut self, kind: ConfirmKind) {
         match kind {
-            ConfirmKind::Delete(id) => self.delete(id, true),
+            ConfirmKind::Delete { id, .. } => self.delete(id, true),
             ConfirmKind::ClosePane(pane) => {
                 let terminals = self.pane_terminals(std::slice::from_ref(&pane));
                 self.close_with(terminals, WsOp::ClosePane { pane });
@@ -386,6 +434,19 @@ impl WsApp {
         }
     }
 
+    /// Delete a worktree workspace and remove its clean git worktree & merged branch.
+    pub(super) fn delete_worktree(&mut self, id: String, wt: workspace::Worktree) {
+        let folder = self.doc.workspace(&id).map(|(_, w)| w.folder.clone()).unwrap_or_default();
+        let kill = self.terminals_of(&id);
+        self.actions.push(Action::DeleteWorktreeWorkspace {
+            ops: vec![WsOp::DeleteWorkspace { id }],
+            kill,
+            repo: wt.repo,
+            folder,
+            branch: wt.branch,
+        });
+    }
+
     /// Drop the pane or tab from the document, then end its programs.
     pub(super) fn close_with(&mut self, terminals: Vec<String>, op: WsOp) {
         if let Err(e) = self.check(std::slice::from_ref(&op)) {
@@ -403,6 +464,49 @@ impl WsApp {
     /// the dialog instead of after it closed.
     pub(super) fn submit_form(&mut self) {
         let Some(Dialog::Form(form)) = self.dialog.take() else { return };
+        if let FormKind::AddWorkspace { project, git_root: Some(repo), worktree: true, .. } = &form.kind {
+            let name = form.fields[0].input.value().trim().to_string();
+            let raw_folder = form.fields[2].input.value().trim().to_string();
+            let branch = form.fields.get(3).map(|fl| fl.input.value().trim().to_string()).unwrap_or_default();
+            if raw_folder.is_empty() {
+                return self.form_error(form, "the folder can't be empty".into());
+            }
+            if branch.is_empty() {
+                return self.form_error(form, "the branch name can't be empty".into());
+            }
+            let folder_path = expand_home(&raw_folder);
+            if folder_path.exists() {
+                return self.form_error(form, format!("{raw_folder} already exists"));
+            }
+            let folder = folder_path.to_string_lossy().into_owned();
+            let ws_id = new_id("w");
+            let ops = vec![
+                WsOp::AddWorkspace {
+                    project: project.clone(),
+                    id: ws_id.clone(),
+                    name,
+                    folder: folder.clone(),
+                    tab_id: new_id("t"),
+                    pane_id: new_id("n"),
+                },
+                WsOp::SetWorktree {
+                    id: ws_id.clone(),
+                    worktree: Some(workspace::Worktree { repo: repo.clone(), branch: branch.clone() }),
+                },
+            ];
+            if let Err(e) = self.check(&ops) {
+                return self.form_error(form, e);
+            }
+            self.pending_open = Some(ws_id);
+            self.zoom = None;
+            self.actions.push(Action::CreateWorktreeWorkspace {
+                repo: repo.clone(),
+                folder,
+                branch,
+                ops,
+            });
+            return;
+        }
         let built = self.build_op(&form);
         match built {
             Ok((ops, pending_sel, pending_open)) => {
@@ -436,19 +540,20 @@ impl WsApp {
             return Ok((vec![WsOp::SetProjectEnv { id: project.clone(), env }], None, None));
         }
         let name = form.fields[0].input.value().trim().to_string();
-        let folder = || existing_dir(form.fields[1].input.value());
+        let folder_at = |i: usize| existing_dir(form.fields[i].input.value());
         Ok(match &form.kind {
             FormKind::AddProject => {
                 let id = new_id("p");
-                (vec![WsOp::AddProject { id: id.clone(), name, root: folder()? }], Some(id), None)
+                (vec![WsOp::AddProject { id: id.clone(), name, root: folder_at(1)? }], Some(id), None)
             }
-            FormKind::AddWorkspace { project } => {
+            FormKind::AddWorkspace { project, git_root, .. } => {
                 let id = new_id("w");
+                let folder_idx = if git_root.is_some() { 2 } else { 1 };
                 let op = WsOp::AddWorkspace {
                     project: project.clone(),
                     id: id.clone(),
                     name,
-                    folder: folder()?,
+                    folder: folder_at(folder_idx)?,
                     tab_id: new_id("t"),
                     pane_id: new_id("n"),
                 };
@@ -478,6 +583,51 @@ impl WsApp {
             }
             FormKind::Env { .. } => unreachable!("handled above"),
         })
+    }
+}
+
+/// Keep the Add Workspace worktree toggle, folder, and branch fields in sync.
+fn sync_worktree_form(f: &mut Form, edited: usize, project_root: &str) {
+    let FormKind::AddWorkspace { git_root: Some(repo), worktree, auto_folder, auto_branch, .. } = &mut f.kind else {
+        return;
+    };
+    let repo_path = std::path::PathBuf::from(repo.as_str());
+    match edited {
+        1 => {
+            *worktree = !*worktree;
+            f.fields[1].toggle = Some(*worktree);
+            let name = f.fields[0].input.value().trim().to_string();
+            if *worktree {
+                f.fields[2].is_dir = false;
+                if *auto_folder {
+                    let wt = crate::git::default_worktree_path(&repo_path, &name);
+                    f.fields[2].input = TextInput::new(wt.to_string_lossy().into_owned());
+                }
+                let br = if name.is_empty() { String::new() } else { crate::git::slugify(&name) };
+                f.fields.push(WsApp::field_hint("branch", "e.g. feat/auth", br));
+            } else {
+                f.fields.truncate(3);
+                f.fields[2].is_dir = true;
+                if *auto_folder {
+                    f.fields[2].input = TextInput::new(project_root);
+                }
+                f.focus = f.focus.min(f.fields.len() - 1);
+            }
+        }
+        0 if *worktree => {
+            let name = f.fields[0].input.value().trim().to_string();
+            if *auto_folder {
+                let wt = crate::git::default_worktree_path(&repo_path, &name);
+                f.fields[2].input = TextInput::new(wt.to_string_lossy().into_owned());
+            }
+            if *auto_branch && f.fields.len() > 3 {
+                let br = if name.is_empty() { String::new() } else { crate::git::slugify(&name) };
+                f.fields[3].input = TextInput::new(br);
+            }
+        }
+        2 => *auto_folder = false,
+        3 => *auto_branch = false,
+        _ => {}
     }
 }
 

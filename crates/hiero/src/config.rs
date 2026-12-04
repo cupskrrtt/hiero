@@ -108,6 +108,8 @@ pub struct Notify {
     pub desktop: bool,
     /// Which changes alert: blocked, error, done, exited, failed.
     pub on: Vec<String>,
+    /// Suppress alerts for the workspace currently open in Hiero.
+    pub mute_active: bool,
 }
 
 impl Default for Notify {
@@ -117,6 +119,7 @@ impl Default for Notify {
             desktop: true,
             // The workspace raises "blocked" (needs you or error) and "done".
             on: ["blocked", "done"].map(String::from).to_vec(),
+            mute_active: false,
         }
     }
 }
@@ -206,6 +209,7 @@ bell = true
 desktop = true           # notify-send, or a Windows toast (Windows and WSL)
 # what alerts you: blocked (a workspace needs you, or a program errored), done
 on = ["blocked", "done"]
+mute_active = false      # set true to silence alerts for the currently open workspace
 
 [theme]
 # preset: default, tokyo-night, catppuccin-mocha, gruvbox, nord
@@ -241,6 +245,12 @@ pub struct UiState {
     /// Sidebar width in columns (None: the default).
     pub sidebar_width: Option<u16>,
     pub sidebar_hidden: bool,
+    /// Compact 4-column rail mode (None: default on).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sidebar_rail: Option<bool>,
+    /// Live-chosen theme preset (`ctrl+b C`), persisted across restarts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theme_preset: Option<String>,
 }
 
 fn ui_state_path() -> PathBuf {
@@ -271,11 +281,15 @@ mod tests {
     #[test]
     fn default_file_parses_and_partial_files_work() {
         let c: Config = toml::from_str(DEFAULT_TOML).unwrap();
-        assert!(c.notify.wants("blocked") && !c.notify.wants("exited"));
+        assert!(c.notify.wants("blocked") && !c.notify.wants("exited") && !c.notify.mute_active);
 
-        let c: Config = toml::from_str("[notify]\nbell = false").unwrap();
-        assert!(!c.notify.bell && c.notify.desktop, "unset fields keep defaults");
+        let c: Config = toml::from_str("[notify]\nbell = false\nmute_active = true").unwrap();
+        assert!(!c.notify.bell && c.notify.desktop && c.notify.mute_active, "unset fields keep defaults");
         assert!(toml::from_str::<Config>("[notify]\ntypo = 1").is_err());
+
+        let ui: UiState = serde_json::from_str(r#"{"sidebar_rail":false,"theme_preset":"nord"}"#).unwrap();
+        assert_eq!(ui.sidebar_rail, Some(false));
+        assert_eq!(ui.theme_preset.as_deref(), Some("nord"));
     }
 
     #[test]

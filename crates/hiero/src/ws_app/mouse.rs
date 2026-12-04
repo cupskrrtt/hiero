@@ -13,22 +13,35 @@ impl WsApp {
         let sb_rect = ws_ui::sidebar_rect(self.screen, self.disconnected.is_some(), self.sidebar_drawer_cols());
         if sb_rect.width > 0 && inside(sb_rect) {
             let list = ws_ui::sidebar_list_rect(self, sb_rect);
-            if !inside(list) {
-                return Hit::Nothing;
+            if inside(list) {
+                let entries = ws_ui::sidebar_entries(self);
+                let cursor = ws_ui::sidebar_cursor(&entries, &self.sel);
+                let i = ws_ui::sidebar_top(cursor, list.height as usize) + (y - list.y) as usize;
+                return match entries.get(i) {
+                    Some(ws_ui::SidebarEntry::Row(r)) => Hit::Sidebar(r.id().to_string()),
+                    _ => Hit::Nothing,
+                };
             }
-            let entries = ws_ui::sidebar_entries(self);
-            let cursor = ws_ui::sidebar_cursor(&entries, &self.sel);
-            let i = ws_ui::sidebar_top(cursor, list.height as usize) + (y - list.y) as usize;
-            return match entries.get(i) {
-                Some(ws_ui::SidebarEntry::Row(r)) => Hit::Sidebar(r.id().to_string()),
-                _ => Hit::Nothing,
-            };
+            let panes = ws_ui::sidebar_panes_rect(self, sb_rect);
+            if inside(panes)
+                && let Some((_, tab)) = self.active()
+                && let Some(p) = tab.layout.panes().get((y - panes.y) as usize)
+            {
+                return Hit::SidebarPane(p.id.clone());
+            }
+            return Hit::Nothing;
         }
         if inside(a.tabs) {
             if self.active().is_none() {
                 return Hit::Nothing;
             }
             let at = x - a.tabs.x;
+            if let Some((from, width)) = ws_ui::attention_pill_span(self)
+                && at >= from
+                && at < from + width
+            {
+                return Hit::AttentionPill;
+            }
             let i = ws_ui::tab_cells(self).iter().position(|&(from, width)| at >= from && at < from + width);
             return i.map_or(Hit::Nothing, Hit::Tab);
         }
@@ -113,10 +126,18 @@ impl WsApp {
                     self.toggle_collapse(&id);
                 }
             }
+            Hit::SidebarPane(id) if left => {
+                self.focus = Focus::Workspace;
+                self.zoom = None;
+                if self.focused_pane().as_deref() != Some(id.as_str()) {
+                    self.edit(WsOp::SetFocus { pane: id });
+                }
+            }
             Hit::Tab(i) if left => {
                 self.focus = Focus::Workspace;
                 self.go_tab(Some(i), 0);
             }
+            Hit::AttentionPill if left => self.open_inbox(),
             Hit::Border(border) if left => {
                 let (_, t) = self.active()?;
                 let v = if border.dir == Dir::Horizontal { x } else { y };

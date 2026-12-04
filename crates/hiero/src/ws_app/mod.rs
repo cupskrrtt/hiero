@@ -89,6 +89,21 @@ pub enum Action {
     Update(Vec<WsOp>),
     /// Apply document ops and, only if the write succeeds, kill and remove these terminals.
     UpdateThenKill { ops: Vec<WsOp>, kill: Vec<String> },
+    /// Create a git worktree off the UI thread, then add the workspace (rolling back the worktree if doc update fails).
+    CreateWorktreeWorkspace {
+        repo: String,
+        folder: String,
+        branch: String,
+        ops: Vec<WsOp>,
+    },
+    /// Verify a worktree is clean & merged, kill terminals, delete workspace, then remove the worktree and branch.
+    DeleteWorktreeWorkspace {
+        ops: Vec<WsOp>,
+        kill: Vec<String>,
+        repo: String,
+        folder: String,
+        branch: String,
+    },
     /// Close the pane's attach stream (the program keeps running).
     Detach(String),
     /// Start or attach, then stream into a pane of this many inner cells.
@@ -223,7 +238,16 @@ pub fn neighbor(rects: &[(String, Rect)], from: &str, nav: Nav) -> Option<String
 
 pub enum FormKind {
     AddProject,
-    AddWorkspace { project: String },
+    AddWorkspace {
+        project: String,
+        /// Canonical git repo root when the project is a git repo.
+        git_root: Option<String>,
+        /// Whether creating a git worktree is toggled on.
+        worktree: bool,
+        /// Keep auto-filling folder/branch from workspace name until edited manually.
+        auto_folder: bool,
+        auto_branch: bool,
+    },
     Rename { id: String },
     RenameTab { id: String },
     RenamePane { pane: String },
@@ -238,7 +262,7 @@ pub enum FormKind {
 /// What a yes/no question is about.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConfirmKind {
-    Delete(String),
+    Delete { id: String, worktree: Option<workspace::Worktree> },
     ClosePane(String),
     CloseTab(String),
     /// Restart these panes (their ids) so they get the project's new environment.
@@ -249,6 +273,8 @@ pub struct Field {
     pub label: &'static str,
     pub placeholder: &'static str,
     pub is_dir: bool,
+    /// When `Some`, this row is a boolean toggle (`Space` flips it) rather than a text input.
+    pub toggle: Option<bool>,
     pub input: TextInput,
 }
 
@@ -284,8 +310,12 @@ pub enum Out {
 pub enum Hit {
     /// A sidebar row (project or workspace id).
     Sidebar(String),
+    /// A pane row in the sidebar's bottom `─ panes ─` drawer.
+    SidebarPane(String),
     /// A tab of the tabs bar.
     Tab(usize),
+    /// The top-right `◐ project › ws` attention pill in the tabs bar.
+    AttentionPill,
     /// A pane. `cell` is pane-local (0-based, inside the border); `None` on
     /// the border or the title.
     Pane { id: String, cell: Option<(u16, u16)> },
@@ -425,6 +455,12 @@ pub struct WsApp {
     pending_env: Option<(String, BTreeMap<String, String>)>,
     /// Active live-selected theme preset (if changed during this session).
     pub active_theme: Option<String>,
+    /// Theme preset confirmed via `ctrl+b C` to persist in `ui.json`.
+    pub theme_override: Option<String>,
+    /// Suppress desktop/bell alerts for the currently open workspace (`[notify] mute_active`).
+    pub mute_active: bool,
+    /// Cached git branch & dirty state, keyed by workspace folder path.
+    pub git_info: HashMap<String, crate::git::GitInfo>,
 }
 
 impl WsApp {
@@ -473,6 +509,9 @@ impl WsApp {
             pending_open: None,
             pending_env: None,
             active_theme: None,
+            theme_override: None,
+            mute_active: false,
+            git_info: HashMap::new(),
         }
     }
 
@@ -538,6 +577,25 @@ impl WsApp {
         self.doc.workspace(id).map(|(_, w)| workspace::workspace_status(w, &self.set)).unwrap_or(WsStatus::None)
     }
 
+    pub fn ws_git(&self, id: &str) -> Option<&crate::git::GitInfo> {
+        let (_, w) = self.doc.workspace(id)?;
+        self.git_info.get(&w.folder)
+    }
+
+    /// Unique non-empty workspace folders to poll for git branch/dirty state.
+    pub fn git_folders(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for p in &self.doc.projects {
+            for w in &p.workspaces {
+                if !w.folder.is_empty() && seen.insert(w.folder.clone()) {
+                    out.push(w.folder.clone());
+                }
+            }
+        }
+        out
+    }
+
     pub fn tab_status(&self, tab: &Tab) -> WsStatus {
         workspace::tab_status(tab, &self.set)
     }
@@ -572,19 +630,7 @@ impl WsApp {
                 .iter()
                 .filter(|w| workspace::workspace_status(w, &self.set) == WsStatus::Attention)
                 .map(move |w| {
-                    let detail = w
-                        .all_panes()
-                        .into_iter()
-                        .filter_map(|pane| pane.terminal.as_deref().and_then(|a| self.set.terminals.get(a)))
-                        .filter(|t| t.is_live() && matches!(t.agent_state(), AgentState::Blocked | AgentState::Error))
-                        .filter_map(|t| t.status.as_ref())
-                        .find_map(|s| {
-                            if !s.msg.trim().is_empty() {
-                                Some(s.msg.trim().to_string())
-                            } else {
-                                s.kind.as_deref().filter(|k| !k.is_empty()).map(str::to_string)
-                            }
-                        });
+                    let detail = workspace_status_detail(w, &self.set, WsStatus::Attention);
                     (p.name.clone(), w.name.clone(), detail)
                 })
         });
@@ -659,16 +705,23 @@ impl WsApp {
                 if *s == before {
                     continue;
                 }
+                if self.mute_active && self.open.as_deref() == Some(id.as_str()) {
+                    continue;
+                }
                 let Some((p, w)) = self.doc.workspace(id) else { continue };
-                let (what, body) = match s {
+                let (what, fallback) = match s {
                     WsStatus::Attention => ("blocked", "needs you"),
                     WsStatus::Done => ("done", "is done"),
                     _ => continue,
                 };
+                let body = match workspace_status_detail(w, &self.set, *s) {
+                    Some(detail) => format!("{} › {} — {detail}", p.name, w.name),
+                    None => format!("{} › {} {fallback}", p.name, w.name),
+                };
                 alerts.push(Alert {
                     what: what.into(),
                     title: format!("{} › {}", p.name, w.name),
-                    body: format!("{} › {} {body}", p.name, w.name),
+                    body,
                 });
             }
         }
@@ -819,6 +872,33 @@ impl WsApp {
         self.flash.as_ref().filter(|f| f.at.elapsed() < Duration::from_secs(5)).map(|f| (f.msg.as_str(), f.error))
     }
 
+}
+
+/// Extract the most informative OSC 7501 status detail (`kind: msg`, `msg`, or `kind`)
+/// from a workspace's live panes matching `state`.
+fn workspace_status_detail(w: &Workspace, set: &TerminalSet, state: WsStatus) -> Option<String> {
+    w.all_panes()
+        .into_iter()
+        .filter_map(|pane| pane.terminal.as_deref().and_then(|a| set.terminals.get(a)))
+        .filter(|t| {
+            t.is_live()
+                && match state {
+                    WsStatus::Attention => matches!(t.agent_state(), AgentState::Blocked | AgentState::Error),
+                    WsStatus::Done => t.agent_state() == AgentState::Done,
+                    _ => false,
+                }
+        })
+        .filter_map(|t| t.status.as_ref())
+        .find_map(|s| {
+            let msg = s.msg.trim();
+            let kind = s.kind.as_deref().filter(|k| !k.is_empty());
+            match (kind, msg.is_empty()) {
+                (Some(k), false) => Some(format!("{k}: {msg}")),
+                (Some(k), true) => Some(k.to_string()),
+                (None, false) => Some(msg.to_string()),
+                (None, true) => None,
+            }
+        })
 }
 
 /// The panes of a project whose terminal is running now, with where they are

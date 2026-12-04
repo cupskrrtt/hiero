@@ -87,12 +87,12 @@ The bottom bar shows `prefix` until the next key.
 | `c` / `PgUp` | [copy mode](#copy-mode): scroll back through the pane, select and copy (`PgUp` starts a page up) |
 | `w` | switch between sidebar and workspace (shows a hidden sidebar) |
 | `b` | hide or show the sidebar |
-| `m` | toggle compact live agent rail vs pinned sidebar |
+| `m` | toggle compact live agent rail vs pinned sidebar (remembered in `ui.json`) |
 | `<` / `>` | narrower / wider sidebar (4 columns a step, 16 to 60) |
-| `n` / `N` | new workspace in this project / new project |
+| `n` / `N` | new workspace in this project (with optional git worktree) / new project |
 | `a` | jump to the next workspace needing attention |
-| `i` | open the global **Agent Inbox** (live preview, quick approve/deny, inline reply, interrupt, jump) |
-| `C` | preview and switch theme preset live |
+| `i` | open the global **Agent Inbox** (auto-refreshing preview, quick approve/deny, inline reply, adopt unmanaged terminals with `p`/`t`, interrupt, jump) |
+| `C` | preview and switch theme preset live (persisted in `ui.json`) |
 | `?` | help |
 | `q` | quit Hiero; the terminals keep running |
 | `ctrl+b` | send `ctrl+b` itself to the program |
@@ -111,7 +111,7 @@ workspace instead.
 | `i` | open the global Agent Inbox |
 | `r` | rename |
 | `e` | edit the project's environment variables (as above) |
-| `D` | delete; asks: `y` end its terminals · `k` keep them running · `n` cancel |
+| `D` | delete; asks: `y` end its terminals · `w` also remove clean git worktree & merged branch · `k` keep them running · `n` cancel |
 | `J` / `K` | move down / up |
 | `z` | fold or unfold the project |
 | `Esc`, `l`, `→`, `Tab` | back to the workspace |
@@ -121,7 +121,8 @@ workspace instead.
 
 | Mouse | Action |
 |---|---|
-| click a workspace / a project | open it / fold or unfold it |
+| click a workspace / a project / a pane in `─ panes ─` | open it / fold or unfold it / focus the pane |
+| click the top-right `◐ project › ws` attention pill | open the Agent Inbox |
 | click a tab | go to it |
 | click a pane | focus it |
 | drag the line between two panes | resize the split (saved when you let go) |
@@ -258,6 +259,7 @@ scrollback = 5000        # lines of history per pane, for copy mode; 0 turns it 
 bell = true
 desktop = true           # notify-send on Linux; a Windows toast on Windows and WSL
 on = ["blocked", "done"] # blocked: a workspace needs you (or a program errored); done
+mute_active = false      # set true to silence alerts for the currently open workspace
 ```
 
 Sections left over from old versions (`[board]`, `[agents]`, `[keys]`) are skipped with a warning.
@@ -355,10 +357,9 @@ Outside Hiero (when `$HIERO_PANE` is unset), it does nothing.
 | 1 | A program shows `·` until it reports a status to herdr-core (OSC 7501), e.g. while Claude waits at its "trust this folder?" dialog. Claude Code 2.1.319+ reports by itself; other agents may not at all. | A new pane can look idle while it waits for you. |
 | 2 | A restored pane runs its command again from the start. | The old program's state and screen are gone (see `claude --continue` above). |
 | 3 | A second client attached to a pane's terminal (e.g. `hc attach`) takes its size: herdr-core sizes a terminal for the last active viewer. | The program reflows until Hiero's pane is used again. |
-| 4 | Hiero doesn't honour synchronized output (`CSI ?2026`). | During heavy redraws you may glimpse a half-drawn frame for a moment; it settles. |
-| 5 | Windows: tried day to day in Alacritty; not in Windows Terminal or conhost. Bracketed paste may be refused by a console. win32-input-mode (`CSI ?9001h`) isn't implemented, and herdr-core's `socket` config key isn't read. | A multi-line paste may arrive as typed lines; a program that insists on win32 key encoding may misread keys. |
-| 6 | The desktop notification on WSL (a Windows toast) has never been confirmed on screen. | It may be silent; the bell still rings. |
-| 7 | No prebuilt binaries and no AUR entry; the PKGBUILD builds a local checkout. | Install from source. |
+| 4 | Windows: tried day to day in Alacritty; not in Windows Terminal or conhost. Bracketed paste may be refused by a console, and herdr-core's `socket` config key isn't read. | A multi-line paste may arrive as typed lines. |
+| 5 | The desktop notification on WSL (a Windows toast) has never been confirmed on screen. | It may be silent; the bell still rings. |
+| 6 | No prebuilt binaries and no AUR entry; the PKGBUILD builds a local checkout. | Install from source. |
 
 Fixed recently: panes have scrollback and a [copy mode](#copy-mode); neovim's left/right-margin scrolling (the main buffer beside a dap-ui sidebar used
 to wipe the sidebar) — Hiero carries a vt100 fork that supports margins; a pane streaming fast

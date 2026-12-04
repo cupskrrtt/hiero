@@ -2693,3 +2693,149 @@ fn complete_dir_stops_at_common_prefix_before_entering_first_match() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn status_alerts_include_detail_and_respect_mute_active() {
+    let mut a = app();
+    let mut doc = a.doc.clone();
+    apply(&mut doc, &WsOp::SetTerminal { pane: "n-w1".into(), terminal: Some("t1".into()) }).unwrap();
+    apply(&mut doc, &WsOp::SetTerminal { pane: "n-w2".into(), terminal: Some("t2".into()) }).unwrap();
+    a.on_doc(doc);
+    a.open = Some("w1".into());
+    a.mute_active = true;
+    a.set.terminals.insert("t1".into(), terminal("t1", true));
+    a.set.terminals.insert("t2".into(), terminal("t2", true));
+    assert!(a.status_alerts().is_empty());
+
+    let mut t1 = terminal("t1", true);
+    t1.status = Some(hc_client::Status {
+        state: "blocked".into(),
+        app: "claude-code".into(),
+        kind: Some("permission".into()),
+        msg: "approve Bash".into(),
+        progress: None,
+        title: String::new(),
+    });
+    let mut t2 = terminal("t2", true);
+    t2.status = Some(hc_client::Status {
+        state: "blocked".into(),
+        app: "claude-code".into(),
+        kind: Some("permission".into()),
+        msg: "approve Edit".into(),
+        progress: None,
+        title: String::new(),
+    });
+    a.set.terminals.insert("t1".into(), t1);
+    a.set.terminals.insert("t2".into(), t2);
+
+    let alerts = a.status_alerts();
+    assert_eq!(alerts.len(), 1, "active workspace w1 should be muted");
+    assert!(alerts[0].body.contains("shosha › backend — permission: approve Edit"), "{}", alerts[0].body);
+}
+
+#[test]
+fn inbox_auto_refreshes_preview_and_adopts_unmanaged_terminal() {
+    let mut a = app();
+    open_attached(&mut a, "w1");
+    a.client_up = true;
+    let mut unmanaged = terminal("t99", true);
+    unmanaged.name = Some("helper".into());
+    unmanaged.status = Some(hc_client::Status {
+        state: "working".into(),
+        app: "codex".into(),
+        kind: None,
+        msg: "running".into(),
+        progress: None,
+        title: String::new(),
+    });
+    a.set.terminals.insert("t99".into(), unmanaged);
+
+    a.open_inbox();
+    a.on_preview("t99", Ok("existing preview".into()));
+    a.actions.clear();
+
+    // 1s tick re-requests preview without wiping the existing preview text.
+    a.on_tick();
+    assert!(a.actions.iter().any(|x| matches!(x, Action::ReadPreview { addr, .. } if addr == "t99")));
+    let Some(Dialog::Inbox(inbox)) = &a.dialog else { panic!("inbox closed") };
+    assert_eq!(inbox.preview.as_ref().and_then(|r| r.as_ref().ok()).map(String::as_str), Some("existing preview"));
+
+    // Pressing `p` adopts the unmanaged terminal into a split in the active workspace and attaches to it.
+    a.actions.clear();
+    a.on_key(key('p'));
+    assert!(a.dialog.is_none());
+    let ops: Vec<WsOp> = a
+        .actions
+        .iter()
+        .filter_map(|x| if let Action::Update(ops) = x { Some(ops.clone()) } else { None })
+        .flatten()
+        .collect();
+    assert!(ops.iter().any(|op| matches!(op, WsOp::SplitPane { .. })));
+    assert!(ops.iter().any(|op| matches!(op, WsOp::SetTerminal { terminal: Some(t), .. } if t == "t99")));
+    assert!(a.actions.iter().any(|x| matches!(x, Action::Open { plan: Plan::Attach { addr, .. }, .. } if addr == "t99")));
+}
+
+#[test]
+fn worktree_form_toggles_autofills_and_delete_emits_worktree_action() {
+    let tmp = std::env::temp_dir().join(format!("hiero-wt-form-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let repo = tmp.join("demo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let run = |args: &[&str]| {
+        let o = std::process::Command::new("git").arg("-C").arg(&repo).args(args).output().unwrap();
+        assert!(o.status.success(), "{args:?}");
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.email", "t@e.com"]);
+    run(&["config", "user.name", "T"]);
+    std::fs::write(repo.join("a"), "1").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-m", "init"]);
+
+    let mut a = app();
+    let mut doc = WsDoc::default();
+    apply(&mut doc, &WsOp::AddProject { id: "p1".into(), name: "demo".into(), root: repo.to_string_lossy().into_owned() }).unwrap();
+    apply(&mut doc, &WsOp::AddWorkspace {
+        project: "p1".into(), id: "w1".into(), name: "wt-ws".into(),
+        folder: tmp.join("demo.worktrees").join("wt-ws").to_string_lossy().into_owned(),
+        tab_id: "t1".into(), pane_id: "n1".into(),
+    }).unwrap();
+    apply(&mut doc, &WsOp::SetWorktree {
+        id: "w1".into(),
+        worktree: Some(workspace::Worktree { repo: repo.to_string_lossy().into_owned(), branch: "feat-1".into() }),
+    }).unwrap();
+    a.on_doc(doc);
+    a.sel = "p1".into();
+    a.actions.clear();
+
+    // Open Add Workspace form in git repo: has name, worktree toggle, folder.
+    a.add_workspace_form();
+    let Some(Dialog::Form(f)) = &a.dialog else { panic!("form") };
+    assert_eq!(f.fields.len(), 3);
+    assert_eq!(f.fields[1].toggle, Some(false));
+
+    // Type name `feat-a`, tab to worktree toggle, press Space -> branch field appears and folder auto-fills.
+    for ch in "feat-a".chars() {
+        a.on_key(key(ch));
+    }
+    a.on_key(code(KeyCode::Tab));
+    a.on_key(key(' '));
+    let Some(Dialog::Form(f)) = &a.dialog else { panic!("form") };
+    assert_eq!(f.fields.len(), 4);
+    assert_eq!(f.fields[1].toggle, Some(true));
+    assert!(f.fields[2].input.value().ends_with("feat-a"), "{}", f.fields[2].input.value());
+    assert_eq!(f.fields[3].input.value(), "feat-a");
+
+    // Submit emits CreateWorktreeWorkspace.
+    a.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    assert!(a.actions.iter().any(|x| matches!(x, Action::CreateWorktreeWorkspace { branch, .. } if branch == "feat-a")));
+
+    // Delete confirm on a worktree workspace with `w` emits DeleteWorktreeWorkspace.
+    a.actions.clear();
+    a.sel = "w1".into();
+    a.delete_confirm();
+    a.on_key(key('w'));
+    assert!(a.actions.iter().any(|x| matches!(x, Action::DeleteWorktreeWorkspace { branch, .. } if branch == "feat-1")));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

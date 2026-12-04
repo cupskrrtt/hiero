@@ -1,7 +1,7 @@
 //! Document operations (`WsOp`), validation, and split planning.
 
 use super::layout::{normalize, remove_pane, resize, split};
-use super::{Dir, Layout, Pane, Project, Tab, Workspace, WsDoc};
+use super::{Dir, Layout, Pane, Project, Tab, Workspace, Worktree, WsDoc};
 use hc_client::TerminalSet;
 use std::collections::BTreeMap;
 
@@ -28,6 +28,8 @@ pub enum WsOp {
     DeleteWorkspace { id: String },
     /// Moves within its project.
     MoveWorkspace { id: String, dir: Move },
+    /// Attach or clear git worktree metadata on a workspace.
+    SetWorktree { id: String, worktree: Option<Worktree> },
     /// A new tab with one shell pane; it becomes the active tab.
     AddTab { workspace: String, id: String, name: String, pane_id: String },
     /// Refused for the last tab: a workspace always has one.
@@ -209,6 +211,7 @@ pub fn apply(doc: &mut WsDoc, op: &WsOp) -> Result<(), String> {
                 folder: folder.clone(),
                 tabs: vec![new_tab(tab_id, "shell", pane_id)],
                 active_tab: 0,
+                worktree: None,
                 extra: Default::default(),
             });
         }
@@ -228,6 +231,10 @@ pub fn apply(doc: &mut WsDoc, op: &WsOp) -> Result<(), String> {
         WsOp::MoveWorkspace { id, dir } => {
             let (pi, wi) = ws_ix(doc, id)?;
             shift(&mut doc.projects[pi].workspaces, wi, *dir);
+        }
+        WsOp::SetWorktree { id, worktree } => {
+            let (pi, wi) = ws_ix(doc, id)?;
+            doc.projects[pi].workspaces[wi].worktree = worktree.clone();
         }
         WsOp::AddTab { workspace, id, name, pane_id } => {
             let (pi, wi) = ws_ix(doc, workspace)?;
