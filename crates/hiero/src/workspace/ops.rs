@@ -142,6 +142,7 @@ fn new_tab(id: &str, name: &str, pane_id: &str) -> Tab {
         focus: pane_id.into(),
         hidden: vec![],
         hidden_by: None,
+        extra: Default::default(),
     }
 }
 
@@ -160,6 +161,7 @@ pub fn apply(doc: &mut WsDoc, op: &WsOp) -> Result<(), String> {
                 collapsed: false,
                 workspaces: vec![],
                 env: BTreeMap::new(),
+                extra: Default::default(),
             });
         }
         WsOp::RenameProject { id, name } => {
@@ -207,6 +209,7 @@ pub fn apply(doc: &mut WsDoc, op: &WsOp) -> Result<(), String> {
                 folder: folder.clone(),
                 tabs: vec![new_tab(tab_id, "shell", pane_id)],
                 active_tab: 0,
+                extra: Default::default(),
             });
         }
         WsOp::RenameWorkspace { id, name } => {
@@ -542,25 +545,29 @@ fn replace_pane(l: &mut Layout, p: &Pane) {
     }
 }
 
-/// Bring a tab's hidden panes back, beside its layout: across the direction
-/// of its top split (one of the same direction would merge and lose its
-/// sizes), the layout keeping the larger share.
+/// Bring a tab's hidden panes back, beside its layout.
 fn unhide(t: &mut Tab) {
     t.hidden_by = None;
-    if t.hidden.is_empty() {
-        return;
+    let layout = std::mem::replace(&mut t.layout, Layout::Pane(Pane::shell("")));
+    t.layout = beside(layout, std::mem::take(&mut t.hidden));
+    normalize(&mut t.layout);
+}
+
+/// `panes` next to `layout`: across the direction of its top split (one of the
+/// same direction would merge and lose its sizes), the layout keeping the larger share.
+pub fn beside(layout: Layout, panes: Vec<Pane>) -> Layout {
+    if panes.is_empty() {
+        return layout;
     }
-    let back: Vec<Layout> = std::mem::take(&mut t.hidden).into_iter().map(Layout::Pane).collect();
-    let dir = match &t.layout {
+    let dir = match &layout {
         Layout::Split { dir: Dir::Horizontal, .. } => Dir::Vertical,
         _ => Dir::Horizontal,
     };
-    let mut sizes = vec![3 * back.len() as u16];
-    sizes.extend(std::iter::repeat_n(1, back.len()));
-    let mut children = vec![std::mem::replace(&mut t.layout, Layout::Pane(Pane::shell("")))];
-    children.extend(back);
-    t.layout = Layout::Split { dir, children, sizes };
-    normalize(&mut t.layout);
+    let mut sizes = vec![3 * panes.len() as u16];
+    sizes.extend(std::iter::repeat_n(1, panes.len()));
+    let mut children = vec![layout];
+    children.extend(panes.into_iter().map(Layout::Pane));
+    Layout::Split { dir, children, sizes }
 }
 
 /// Replace every pane in `l` with the pane of the same id in `from`.

@@ -5,17 +5,25 @@ use crate::workspace::{self, WsDoc, WsOp};
 use crate::ws_app::{Action, Out, Plan, WsApp};
 use crate::{config, keys, notify, ws_ui};
 use anyhow::Result;
-use crossterm::cursor::MoveTo;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event as TermEvent, EventStream,
 };
-use crossterm::terminal::{BeginSynchronizedUpdate, Clear as TermClear, ClearType, EndSynchronizedUpdate};
+use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use crossterm::execute;
 use futures::StreamExt;
 use hc_client::{AttachParams, AttachStream, Client, ErrorKind, Filter, StreamMsg, WatchMsg, Watcher, endpoint};
+use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
+use ratatui::style::Modifier;
 use std::collections::HashMap;
+use std::io::{BufWriter, Stdout};
 use std::path::PathBuf;
+
+/// `std::io::stdout()` is line-buffered with a 1 KB buffer, so a frame reached
+/// the console in dozens of small writes. Each is a WriteConsoleW on Windows,
+/// and conhost/ConPTY can paint between them: torn, half-old frames. A big
+/// buffer hands each frame over in as few writes as possible.
+type Term = ratatui::Terminal<CrosstermBackend<BufWriter<Stdout>>>;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, interval};
@@ -118,7 +126,9 @@ async fn pane_task(
 pub async fn run(config_error: Option<String>) -> Result<()> {
     let path = endpoint::socket_path();
     let mut watch = Watcher::spawn(path.clone(), Filter::default());
-    let mut term = ratatui::init();
+    // init() sets up raw mode, the alternate screen and the panic hook; we draw through our own buffered terminal.
+    drop(ratatui::init());
+    let mut term = Term::new(CrosstermBackend::new(BufWriter::with_capacity(1 << 20, std::io::stdout())))?;
     // ratatui's own panic hook restores raw mode and the screen but not the
     // mouse; without this a crash leaves the shell printing mouse escapes.
     let previous = std::panic::take_hook();
@@ -140,7 +150,7 @@ pub async fn run(config_error: Option<String>) -> Result<()> {
 }
 
 async fn event_loop(
-    term: &mut ratatui::DefaultTerminal,
+    term: &mut Term,
     watch: &mut mpsc::Receiver<WatchMsg>,
     path: PathBuf,
     config_error: Option<String>,
@@ -276,6 +286,7 @@ async fn event_loop(
             ev = keys.next() => match ev {
                 Some(Ok(TermEvent::Key(k))) if keys::is_input(k.kind) => {
                     dirty = true;
+                    let k = keys::strip_altgr(k);
                     if let Some(out) = app.on_key(k) {
                         let bytes = match out {
                             Out::Key(k) if app.focused_win32_input() => {
@@ -293,7 +304,7 @@ async fn event_loop(
                     dirty = true;
                     if let Some(text) = app.on_paste(&text) {
                         let bytes = if app.focused_bracketed_paste() {
-                            format!("\x1b[200~{text}\x1b[201~")
+                            keys::bracketed_paste(&text)
                         } else {
                             text
                         };
@@ -325,9 +336,7 @@ async fn event_loop(
                 if matches!(msg, WatchMsg::Disconnected { .. }) {
                     client = None;
                 }
-                for a in app.on_watch(&msg) {
-                    notify::alert(&a.what, &a.title, &a.body);
-                }
+                notify::alert_all(app.on_watch(&msg));
             }
             Some(msg) = rx.recv() => {
                 dirty = true;
@@ -566,17 +575,11 @@ fn handle_msg(
 /// (synchronized output) so clear + redraw lands atomically on terminals that
 /// support it (Linux terminals and Windows Terminal; legacy Windows consoles
 /// ignore it safely).
-fn paint_frame(term: &mut ratatui::DefaultTerminal, app: &WsApp, theme: &Theme, full_repaint: &mut bool) -> Result<()> {
+fn paint_frame(term: &mut Term, app: &WsApp, theme: &Theme, full_repaint: &mut bool) -> Result<()> {
     let _ = crossterm::queue!(term.backend_mut(), BeginSynchronizedUpdate);
     let res = (|| -> Result<()> {
         if *full_repaint {
-            // Clear the terminal and reset ratatui's previous buffer directly instead
-            // of calling `term.clear()`, which queries DSR cursor position on stdin
-            // and races with `crossterm::EventStream`.
-            crossterm::queue!(term.backend_mut(), TermClear(ClearType::All), MoveTo(0, 0))?;
-            term.swap_buffers();
-            term.current_buffer_mut().reset();
-            term.swap_buffers();
+            invalidate_screen(term);
             *full_repaint = false;
         }
         term.draw(|f| ws_ui::draw(f, app, theme))?;
@@ -584,6 +587,22 @@ fn paint_frame(term: &mut ratatui::DefaultTerminal, app: &WsApp, theme: &Theme, 
     })();
     let _ = execute!(term.backend_mut(), EndSynchronizedUpdate);
     res
+}
+
+/// Make the next draw rewrite every cell in place, wiping stale cells without
+/// a screen clear: `CSI 2J` + redraw showed as a blank flash wherever the
+/// terminal paints mid-frame (ConPTY ignores mode 2026 on many Windows builds).
+/// No real cell carries every modifier, so each one differs from the marked
+/// back buffer. (Not `term.clear()`: it queries the cursor on stdin and races
+/// `EventStream`.)
+fn invalidate_screen<B: ratatui::backend::Backend>(term: &mut ratatui::Terminal<B>) {
+    // swap_buffers resets the buffer it leaves, so this marks the back buffer and returns.
+    term.swap_buffers();
+    for cell in &mut term.current_buffer_mut().content {
+        cell.reset();
+        cell.modifier = Modifier::all();
+    }
+    term.swap_buffers();
 }
 
 /// Most chunks taken off the stream queue in one pass of the loop.
@@ -670,4 +689,25 @@ async fn open_pane(c: Client, path: PathBuf, plan: Plan, attempt: u64, size: (u1
     params.history = config::get().workspace.scrollback;
     let result = AttachStream::open_at(&path, &params).await.map(Box::new).map_err(|e| e.to_string());
     let _ = tx.send(Msg::Opened { pane: pane.clone(), attempt, addr, cols: size.0, rows: size.1, result });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::invalidate_screen;
+    use ratatui::backend::{Backend, TestBackend};
+    use ratatui::buffer::Cell;
+
+    #[test]
+    fn invalidate_screen_rewrites_stale_cells_including_blanks() {
+        let mut term = ratatui::Terminal::new(TestBackend::new(3, 1)).unwrap();
+        term.draw(|f| f.render_widget("a", f.area())).unwrap();
+        // The terminal shows junk ratatui doesn't know about, over text and over a blank.
+        let junk = Cell::new("x");
+        term.backend_mut().draw([(0, 0, &junk), (2, 0, &junk)].into_iter()).unwrap();
+        term.draw(|f| f.render_widget("a", f.area())).unwrap();
+        term.backend().assert_buffer_lines(["x x"]);
+        invalidate_screen(&mut term);
+        term.draw(|f| f.render_widget("a", f.area())).unwrap();
+        term.backend().assert_buffer_lines(["a  "]);
+    }
 }

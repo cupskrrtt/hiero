@@ -2563,3 +2563,19 @@ fn format_elapsed_formats_units_cleanly() {
     assert_eq!(format_elapsed(Some(1_000), 7_201_000).as_deref(), Some("2h"));
     assert_eq!(format_elapsed(Some(1_000), 172_801_000).as_deref(), Some("2d"));
 }
+
+#[test]
+fn an_older_doc_arriving_late_does_not_replace_a_newer_one() {
+    let mut a = app();
+    let mut newer = a.doc.clone();
+    newer.version = 6;
+    add_project(&mut newer, "p3", "late");
+    let older = WsDoc { version: 5, ..a.doc.clone() };
+    a.on_doc(newer);
+    a.on_doc(older);
+    assert!(a.doc.project("p3").is_some(), "the v5 reply finished last but v6 stays");
+    // After the core went away its versions may start over.
+    a.on_watch(&WatchMsg::Disconnected { error: "gone".into() });
+    a.on_doc(WsDoc { version: 1, ..WsDoc::default() });
+    assert!(a.doc.projects.is_empty());
+}

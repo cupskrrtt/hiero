@@ -36,7 +36,7 @@ fn parse_env_reads_lines() {
 #[test]
 fn project_env_defaults_empty_is_replaced_and_skipped_when_empty() {
     let old = json!({"projects": [{"id": "p", "name": "p"}]});
-    let mut d = WsDoc::from_value(&old);
+    let mut d = WsDoc::from_value(&old).unwrap();
     assert!(d.projects[0].env.is_empty());
     assert!(serde_json::to_value(&d).unwrap()["projects"][0].get("env").is_none());
 
@@ -895,7 +895,7 @@ fn status_spans_tabs_and_projects() {
 
 #[test]
 fn serde_round_trip_keeps_unknown_keys() {
-    let mut d = WsDoc::from_value(&json!({"version": 3, "projects": [], "note": {"a": [1, 2]}}));
+    let mut d = WsDoc::from_value(&json!({"version": 3, "projects": [], "note": {"a": [1, 2]}})).unwrap();
     add_project(&mut d, "p1", "shosha");
     add_ws(&mut d, "p1", "w1", "frontend");
     ok(&mut d, split_op("w1-p", Dir::Horizontal, "b"));
@@ -905,7 +905,7 @@ fn serde_round_trip_keeps_unknown_keys() {
     let v = serde_json::to_value(&d).unwrap();
     assert_eq!(v["version"], 3);
     assert_eq!(v["note"], json!({"a": [1, 2]}));
-    assert_eq!(WsDoc::from_value(&v), d);
+    assert_eq!(WsDoc::from_value(&v).unwrap(), d);
     // Through text too.
     let text = serde_json::to_string(&d).unwrap();
     assert_eq!(serde_json::from_str::<WsDoc>(&text).unwrap(), d);
@@ -941,15 +941,16 @@ fn reading_is_forgiving() {
         "projects": [{"id": "p", "name": "n", "workspaces": [{"id": "w", "name": "x", "tabs": [
             {"id": "t", "name": "shell", "layout": {"type": "pane", "id": "a"}}
         ]}]}]
-    }));
+    })).unwrap();
     let (_, w) = d.workspace("w").unwrap();
     assert_eq!(w.active_tab, 0);
     assert_eq!(w.folder, "");
     assert!(!d.projects[0].collapsed);
     assert_eq!(d.pane("a").unwrap().2.terminal, None);
-    // Null and garbage give an empty doc rather than an error.
-    assert!(WsDoc::from_value(&Value::Null).projects.is_empty());
-    assert!(WsDoc::from_value(&json!({"projects": "nope"})).projects.is_empty());
+    // Null (never written) is an empty doc.
+    assert!(WsDoc::from_value(&Value::Null).unwrap().projects.is_empty());
+    // Unreadable is an error, never empty: an update would write the empty doc back.
+    assert!(WsDoc::from_value(&json!({"projects": "nope"})).is_err());
     // A split without sizes still works.
     let l: Layout = serde_json::from_value(json!({
         "type": "split", "dir": "vertical",
@@ -1189,4 +1190,48 @@ fn resize_pane_keeps_five_percent_floor_even_when_weights_exceed_100() {
         panic!("expected split");
     };
     assert_eq!(sizes, &[380, 20], "donor must stop at 5% of sum (20), not 5");
+}
+
+#[test]
+fn unknown_keys_survive_a_rewrite_at_every_level() {
+    // A newer Hiero wrote keys this one doesn't know; an edit here must keep them.
+    let v = json!({"projects": [{"id": "p", "name": "n", "new_p": 1, "workspaces": [{"id": "w", "name": "x", "new_w": 2, "tabs": [
+        {"id": "t", "name": "shell", "new_t": 3, "layout": {"type": "pane", "id": "a", "new_pane": {"k": 4}}}
+    ]}]}]});
+    let mut d = WsDoc::from_value(&v).unwrap();
+    ok(&mut d, WsOp::RenameProject { id: s("p"), name: s("m") });
+    let out = serde_json::to_value(&d).unwrap();
+    let p = &out["projects"][0];
+    assert_eq!((p["new_p"].clone(), p["workspaces"][0]["new_w"].clone()), (json!(1), json!(2)));
+    let t = &p["workspaces"][0]["tabs"][0];
+    assert_eq!((t["new_t"].clone(), t["layout"]["new_pane"].clone()), (json!(3), json!({"k": 4})));
+}
+
+#[tokio::test]
+async fn update_refuses_to_write_over_an_unreadable_doc() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (ours, theirs) = tokio::io::duplex(64 * 1024);
+    let (r, w) = tokio::io::split(ours);
+    let (client, _) = hc_client::Client::from_parts(r, w, false);
+    // A fake core whose document this version can't read; it records any write.
+    let wrote = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = wrote.clone();
+    tokio::spawn(async move {
+        let (tr, mut tw) = tokio::io::split(theirs);
+        let mut lines = BufReader::new(tr).lines();
+        while let Ok(Some(l)) = lines.next_line().await {
+            let req: Value = serde_json::from_str(&l).unwrap();
+            if req["method"] == "doc.set" {
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let reply = json!({"jsonrpc": "2.0", "id": req["id"], "result": {"value": {"projects": "from the future"}, "version": 7}});
+            let mut out = serde_json::to_vec(&reply).unwrap();
+            out.push(b'\n');
+            tw.write_all(&out).await.unwrap();
+        }
+    });
+    let op = WsOp::AddProject { id: s("p"), name: s("n"), root: s("/") };
+    assert!(super::update(&client, &[op]).await.is_err());
+    assert!(super::load(&client).await.is_err());
+    assert!(!wrote.load(std::sync::atomic::Ordering::SeqCst), "nothing may be written");
 }

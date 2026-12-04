@@ -153,14 +153,8 @@ impl Client {
             .await
     }
 
-    /// Paste text and press Enter (once nobody has typed for a moment).
-    pub async fn send(&self, terminal: &str, text: &str) -> Result<SendResult> {
-        self.call("terminal.send", json!({"terminal": terminal, "text": text}))
-            .await
-    }
-
-    /// Like [`send`](Self::send); `force` types even while the agent is blocked
-    /// (it may be answering its own dialog).
+    /// Paste text and press Enter (once nobody has typed for a moment); `force`
+    /// types even while the agent is blocked (it may be answering its own dialog).
     pub async fn send_with(&self, terminal: &str, text: &str, force: bool) -> Result<SendResult> {
         self.call(
             "terminal.send",
@@ -191,28 +185,6 @@ impl Client {
             .await
     }
 
-    /// Set labels; an empty value removes that key.
-    pub async fn label(&self, terminal: &str, labels: &Labels) -> Result<Terminal> {
-        self.call(
-            "terminal.label",
-            json!({"terminal": terminal, "labels": labels}),
-        )
-        .await
-    }
-
-    pub async fn keep(&self, terminal: &str, keep: bool) -> Result<Terminal> {
-        self.call("terminal.keep", json!({"terminal": terminal, "keep": keep}))
-            .await
-    }
-
-    pub async fn machines(&self) -> Result<MachineListResult> {
-        self.call("machine.list", json!({})).await
-    }
-
-    pub async fn templates(&self) -> Result<TemplatesResult> {
-        self.call("templates.list", json!({})).await
-    }
-
     // ---- documents ----------------------------------------------------------
 
     /// Read a JSON document; `{null, 0}` when never written.
@@ -235,10 +207,6 @@ impl Client {
     ///
     /// In plain mode a subscribed connection carries only notifications, so this
     /// never reuses `self`'s connection.
-    pub async fn subscribe(filter: &crate::events::Filter) -> Result<Subscription> {
-        Self::subscribe_at(&endpoint::socket_path(), filter).await
-    }
-
     pub async fn subscribe_at(path: &Path, filter: &crate::events::Filter) -> Result<Subscription> {
         let (client, rx) = Self::open(path, true).await?;
         Subscription::start(client, rx.expect("notifications enabled"), filter).await

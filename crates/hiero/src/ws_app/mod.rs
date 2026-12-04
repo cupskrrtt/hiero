@@ -700,6 +700,8 @@ impl WsApp {
             }
             WatchMsg::Disconnected { error } => {
                 self.client_up = false;
+                // A restarted core may number its documents from scratch.
+                self.doc.version = 0;
                 self.set.apply_watch(msg);
                 self.disconnected = Some(error.clone());
                 Vec::new()
@@ -731,6 +733,10 @@ impl WsApp {
 
     /// A fresh copy of the document (first read, reload, or after our own edit).
     pub fn on_doc(&mut self, doc: WsDoc) {
+        // A load or write reply that finished after a newer one: keep the newer.
+        if doc.version != 0 && doc.version < self.doc.version {
+            return;
+        }
         // Panes on screen whose terminal the document dropped or swapped
         // (`hiero pane split --reuse`): show the pane's new one, started if
         // needed. Decided from the document alone: the old terminal may already

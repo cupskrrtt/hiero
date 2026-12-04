@@ -230,18 +230,6 @@ pub struct DocSetResult {
     pub version: u64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct TemplateInfo {
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct TemplatesResult {
-    pub templates: Vec<TemplateInfo>,
-}
-
 /// Parameters for `terminal.run`. Build with `RunParams::new()` and the setters.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct RunParams {
@@ -309,40 +297,6 @@ impl RunParams {
         self.labels.insert(k.into(), v.into());
         self
     }
-    pub fn keep(mut self, keep: bool) -> Self {
-        self.keep = keep;
-        self
-    }
-    /// A quiet child of `parent` that outlives it.
-    pub fn child_of(mut self, parent: impl Into<String>) -> Self {
-        self.parent = Some(parent.into());
-        self.no_parent = false;
-        self.no_notify = true;
-        self.outlive_parent = true;
-        self
-    }
-    pub fn on(mut self, machine: impl Into<String>) -> Self {
-        self.on = Some(machine.into());
-        self
-    }
-}
-
-/// Another machine this core added (`hc machine ls`).
-#[derive(Debug, Clone, Deserialize)]
-pub struct MachineView {
-    pub name: String,
-    #[serde(default)]
-    pub host: String,
-    #[serde(default)]
-    pub target: String,
-    /// connecting, connected, needs_login or unreachable.
-    #[serde(default)]
-    pub state: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct MachineListResult {
-    pub machines: Vec<MachineView>,
 }
 
 #[cfg(test)]

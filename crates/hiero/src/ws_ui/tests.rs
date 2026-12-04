@@ -16,44 +16,36 @@ fn sample_app() -> WsApp {
             root: "/tmp".into(),
             collapsed: false,
             env: Default::default(),
+            extra: Default::default(),
             workspaces: vec![Workspace {
                 id: "w1".into(),
                 name: "frontend".into(),
                 folder: "/tmp".into(),
                 active_tab: 0,
+                extra: Default::default(),
                 tabs: vec![
                     Tab {
                         id: "t1".into(),
                         name: "editor".into(),
-                        layout: Layout::Pane(Pane {
-                            id: "pn1".into(),
-                            name: Some("nvim".into()),
-                            command: None,
-                            terminal: None,
-                            cwd: None,
-                        }),
+                        layout: Layout::Pane(Pane { name: Some("nvim".into()), ..Pane::shell("pn1") }),
                         focus: "pn1".into(),
                         hidden: Vec::new(),
                         hidden_by: None,
+                        extra: Default::default(),
                     },
                     Tab {
                         id: "t2".into(),
                         name: "shell".into(),
-                        layout: Layout::Pane(Pane {
-                            id: "pn2".into(),
-                            name: None,
-                            command: None,
-                            terminal: None,
-                            cwd: None,
-                        }),
+                        layout: Layout::Pane(Pane::shell("pn2")),
                         focus: "pn2".into(),
                         hidden: Vec::new(),
                         hidden_by: None,
+                        extra: Default::default(),
                     },
                 ],
             }],
         }],
-        extra: Default::default(),
+        ..Default::default()
     };
     app.on_doc(doc);
     app.open = Some("w1".into());
@@ -141,20 +133,11 @@ fn confirm_dialog_and_theme_picker_and_tab_overflow_render() {
         ws.tabs.push(Tab {
             id: format!("t{i}"),
             name: format!("workspace-tab-{i}"),
-            layout: Layout::Pane(Pane {
-                id: format!("pn{i}"),
-                name: None,
-                command: None,
-                terminal: None,
-                cwd: None,
-            }),
+            layout: Layout::Pane(Pane::shell(&format!("pn{i}"))),
             focus: format!("pn{i}"),
-            hidden: if i == 12 {
-                vec![Pane { id: "h1".into(), name: None, command: None, terminal: None, cwd: None }]
-            } else {
-                Vec::new()
-            },
+            hidden: if i == 12 { vec![Pane::shell("h1")] } else { Vec::new() },
             hidden_by: None,
+            extra: Default::default(),
         });
     }
     ws.active_tab = 11;

@@ -221,25 +221,12 @@ async fn restore_layout(hc: &Client, doc: &workspace::WsDoc, json: &str) -> Resu
     // Panes added to the tab since go next to the saved layout, so
     // it comes back and nothing is lost: across its own direction
     // (a split of the same direction would merge and lose its sizes).
-    let extra: Vec<workspace::Layout> = doc
+    let extra: Vec<workspace::Pane> = doc
         .tab(&saved.tab)
-        .map(|(_, t)| t.layout.panes().into_iter().filter(|p| layout.find(&p.id).is_none()).cloned().collect::<Vec<_>>())
-        .unwrap_or_default()
-        .into_iter()
-        .map(workspace::Layout::Pane)
-        .collect();
+        .map(|(_, t)| t.layout.panes().into_iter().filter(|p| layout.find(&p.id).is_none()).cloned().collect())
+        .unwrap_or_default();
     let added = extra.len();
-    if added > 0 {
-        let dir = match &layout {
-            workspace::Layout::Split { dir: workspace::Dir::Horizontal, .. } => workspace::Dir::Vertical,
-            _ => workspace::Dir::Horizontal,
-        };
-        let mut sizes = vec![3 * added as u16];
-        sizes.extend(std::iter::repeat_n(1, added));
-        let mut children = vec![layout];
-        children.extend(extra);
-        layout = workspace::Layout::Split { dir, children, sizes };
-    }
+    let layout = workspace::beside(layout, extra);
     workspace::update(hc, &[workspace::WsOp::SetLayout { tab: saved.tab, layout }])
         .await
         .map_err(anyhow::Error::msg)?;

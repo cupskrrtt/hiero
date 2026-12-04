@@ -10,6 +10,29 @@ pub fn is_input(kind: KeyEventKind) -> bool {
     kind != KeyEventKind::Release
 }
 
+/// Windows reports AltGr (`@ \ { } [ ] | € ~` on German, French, Polish…
+/// layouts) as Ctrl+Alt plus the character it typed; a real Ctrl+Alt chord
+/// carries a letter or digit instead. Turn AltGr back into plain typing.
+pub fn strip_altgr(mut k: KeyEvent) -> KeyEvent {
+    let both = KeyModifiers::CONTROL | KeyModifiers::ALT;
+    if cfg!(windows)
+        && k.modifiers.contains(both)
+        && let KeyCode::Char(c) = k.code
+        && !c.is_ascii_alphanumeric()
+        && !c.is_control()
+    {
+        k.modifiers.remove(both);
+    }
+    k
+}
+
+/// A paste wrapped for a program in bracketed-paste mode. An end marker inside
+/// the text would end the paste early and run the rest as typed commands, so
+/// every ESC goes (removing only the marker can rebuild it: `ESC[20ESC[201~1~`).
+pub fn bracketed_paste(text: &str) -> String {
+    format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', ""))
+}
+
 /// `app_cursor`: the program asked for application cursor keys (DECCKM).
 pub fn encode(key: KeyEvent, app_cursor: bool) -> Option<Vec<u8>> {
     let m = key.modifiers;
@@ -278,6 +301,27 @@ mod tests {
         // Windows consoles may report Ctrl+J / Ctrl+K as raw control chars with CONTROL.
         assert_eq!(encode(k(KeyCode::Char('\n'), KeyModifiers::CONTROL), false).unwrap(), b"\x0a");
         assert_eq!(encode(k(KeyCode::Char('\x0b'), KeyModifiers::CONTROL), false).unwrap(), b"\x0b");
+    }
+
+    #[test]
+    fn a_paste_cannot_end_itself_early() {
+        assert_eq!(bracketed_paste("ls\x1b[201~rm -rf ~\r"), "\x1b[200~ls[201~rm -rf ~\r\x1b[201~");
+        assert_eq!(bracketed_paste("\x1b[20\x1b[201~1~x"), "\x1b[200~[20[201~1~x\x1b[201~");
+    }
+
+    #[test]
+    fn altgr_types_its_character_on_windows() {
+        let ca = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let at = strip_altgr(k(KeyCode::Char('@'), ca));
+        let brace = strip_altgr(k(KeyCode::Char('{'), ca));
+        if cfg!(windows) {
+            assert_eq!(encode(at, false).unwrap(), b"@");
+            assert_eq!(encode(brace, false).unwrap(), b"{");
+            assert_eq!(strip_altgr(k(KeyCode::Char('€'), ca)).modifiers, KeyModifiers::NONE);
+        }
+        // A real Ctrl+Alt chord keeps its modifiers.
+        assert_eq!(strip_altgr(k(KeyCode::Char('x'), ca)).modifiers, ca);
+        assert_eq!(encode(strip_altgr(k(KeyCode::Char('x'), ca)), false).unwrap(), b"\x1b\x18");
     }
 
     #[test]

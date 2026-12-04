@@ -40,11 +40,14 @@ pub struct Pane {
     /// The hc terminal last seen here (it may be gone by now).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<String>,
+    /// Keys a newer Hiero wrote, kept so this version's writes don't drop them.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 impl Pane {
     pub fn shell(id: &str) -> Pane {
-        Pane { id: id.into(), name: None, command: None, cwd: None, terminal: None }
+        Pane { id: id.into(), name: None, command: None, cwd: None, terminal: None, extra: Map::new() }
     }
 }
 
@@ -109,6 +112,8 @@ pub struct Tab {
     /// The pane that hid them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_by: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 impl Tab {
@@ -131,6 +136,8 @@ pub struct Workspace {
     pub tabs: Vec<Tab>,
     #[serde(default)]
     pub active_tab: usize,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +153,8 @@ pub struct Project {
     /// Variables every terminal started in this project gets.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 /// The whole document. Unknown keys are kept as they are.
@@ -156,17 +165,20 @@ pub struct WsDoc {
     pub projects: Vec<Project>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+    /// The store's version of this copy (0: not from the store). Background
+    /// loads finish in any order; the UI keeps the newest.
+    #[serde(skip)]
+    pub version: u64,
 }
 
 impl WsDoc {
-    pub fn from_value(v: &Value) -> WsDoc {
+    /// A document never written (`null`) is empty. One this version can't read
+    /// is an error, never empty: writing an empty one back would erase it.
+    pub fn from_value(v: &Value) -> Result<WsDoc, String> {
         if v.is_null() {
-            return WsDoc::default();
+            return Ok(WsDoc::default());
         }
-        WsDoc::deserialize(v).unwrap_or_else(|e| {
-            tracing::warn!("doc {DOC_NAME} unreadable, starting empty: {e}");
-            WsDoc::default()
-        })
+        WsDoc::deserialize(v).map_err(|e| format!("doc {DOC_NAME} unreadable (written by another Hiero version?): {e}"))
     }
 
     pub fn project(&self, id: &str) -> Option<&Project> {
@@ -313,13 +325,13 @@ pub async fn update(c: &Client, ops: &[WsOp]) -> Result<WsDoc, String> {
             tokio::time::sleep(std::time::Duration::from_millis(5 + attempt.min(10) * 5 + jitter)).await;
         }
         let cur = c.doc_get(DOC_NAME).await.map_err(|e| e.to_string())?;
-        let mut doc = WsDoc::from_value(&cur.value);
+        let mut doc = WsDoc::from_value(&cur.value)?;
         for op in ops {
             apply(&mut doc, op)?;
         }
         let value = serde_json::to_value(&doc).map_err(|e| e.to_string())?;
         match c.doc_set(DOC_NAME, &value, cur.version).await {
-            Ok(_) => return Ok(doc),
+            Ok(set) => return Ok(WsDoc { version: set.version, ..doc }),
             Err(e) if e.is_kind(ErrorKind::Conflict) => continue,
             Err(e) => return Err(e.to_string()),
         }
@@ -329,7 +341,7 @@ pub async fn update(c: &Client, ops: &[WsOp]) -> Result<WsDoc, String> {
 
 pub async fn load(c: &Client) -> Result<WsDoc, String> {
     let cur = c.doc_get(DOC_NAME).await.map_err(|e| e.to_string())?;
-    Ok(WsDoc::from_value(&cur.value))
+    Ok(WsDoc { version: cur.version, ..WsDoc::from_value(&cur.value)? })
 }
 
 /// A short unique id such as `w-1a2b3c4d`. The caller makes ids so that
@@ -392,7 +404,7 @@ mod layout;
 mod ops;
 
 pub use layout::{Border, borders, drag_sizes, rects, without_pane};
-pub use ops::{Move, SplitRequest, WsOp, apply, cwd_ops, plan_split};
+pub use ops::{Move, SplitRequest, WsOp, apply, beside, cwd_ops, plan_split};
 
 #[cfg(test)]
 mod tests;

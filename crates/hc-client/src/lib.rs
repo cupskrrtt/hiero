@@ -5,7 +5,7 @@
 //! use hc_client::{Client, RunParams};
 //! let hc = Client::connect().await?;
 //! let t = hc.run(&RunParams::new().argv(["bash"]).name("scratch")).await?;
-//! hc.send(&t.address, "echo hi").await?;
+//! hc.send_with(&t.address, "echo hi", false).await?;
 //! println!("{}", hc.read(&t.address, 20).await?.text);
 //! # Ok(()) }
 //! ```

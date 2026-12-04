@@ -63,6 +63,27 @@ pub struct Alert {
     pub body: String,
 }
 
+/// Alerts that arrive together (several agents finishing at once) as one
+/// notification: one bell, one toast process instead of one each.
+pub fn alert_all(alerts: Vec<Alert>) {
+    if let Some(a) = merge(alerts, |w| crate::config::get().notify.wants(w)) {
+        alert(&a.what, &a.title, &a.body);
+    }
+}
+
+/// The wanted alerts as one; `None` when none is wanted.
+fn merge(mut alerts: Vec<Alert>, wants: impl Fn(&str) -> bool) -> Option<Alert> {
+    alerts.retain(|a| wants(&a.what));
+    if alerts.len() <= 1 {
+        return alerts.pop();
+    }
+    Some(Alert {
+        what: alerts[0].what.clone(),
+        title: format!("Hiero: {} workspaces", alerts.len()),
+        body: alerts.iter().map(|a| a.body.as_str()).collect::<Vec<_>>().join("\n"),
+    })
+}
+
 /// Ring the bell and show a notification, as `[notify]` allows, for an
 /// alert of kind `what` (blocked, done, …). Never blocks.
 pub fn alert(what: &str, title: &str, body: &str) {
@@ -123,3 +144,21 @@ $x.Item(1).AppendChild($t.CreateTextNode($env:HIERO_TOAST_BODY)) > $null
 $app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($app).Show([Windows.UI.Notifications.ToastNotification]::new($t))
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::{Alert, merge};
+
+    fn a(what: &str, body: &str) -> Alert {
+        Alert { what: what.into(), title: body.into(), body: body.into() }
+    }
+
+    #[test]
+    fn alerts_together_make_one_notification() {
+        let wants = |w: &str| w != "exited";
+        assert!(merge(vec![a("exited", "x")], wants).is_none());
+        assert_eq!(merge(vec![a("done", "p › w is done"), a("exited", "x")], wants).unwrap().title, "p › w is done");
+        let m = merge(vec![a("done", "p › a is done"), a("blocked", "p › b needs you")], wants).unwrap();
+        assert_eq!((m.title.as_str(), m.body.as_str()), ("Hiero: 2 workspaces", "p › a is done\np › b needs you"));
+    }
+}
