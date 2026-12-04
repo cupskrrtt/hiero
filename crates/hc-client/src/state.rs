@@ -81,12 +81,21 @@ impl TerminalSet {
                     EventData::Keep { keep } => t.keep = *keep,
                     EventData::Status {
                         status,
+                        status_ms,
                         records,
                         reported,
                     } => {
+                        let changed = t.status.as_ref().map(|s| s.state.as_str())
+                            != status.as_ref().map(|s| s.state.as_str());
                         t.status = status.clone();
                         t.records = records.clone();
                         t.reported = *reported;
+                        t.status_ms = match (status_ms, status) {
+                            (Some(ms), _) => Some(*ms),
+                            (None, None) => None,
+                            (None, Some(_)) if changed || t.status_ms.is_none() => Some(now_ms()),
+                            (None, Some(_)) => t.status_ms,
+                        };
                     }
                     EventData::Turn { turn, .. } => t.turn = *turn,
                     EventData::Title { title } => t.title = title.clone(),
@@ -113,6 +122,13 @@ impl TerminalSet {
     pub fn is_empty(&self) -> bool {
         self.terminals.is_empty()
     }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -154,14 +170,48 @@ mod tests {
                     progress: None,
                     title: String::new(),
                 }),
+                status_ms: None,
                 records: Default::default(),
                 reported: true,
             },
         ));
         assert_eq!(s.get("t2").unwrap().agent_state(), AgentState::Blocked);
+        let first_ms = s.get("t2").unwrap().status_ms;
+        assert!(first_ms.is_some(), "status transition sets status_ms");
 
+        // Explicit status_ms from the event is used verbatim; clearing status clears status_ms.
         s.apply(&event(
             13,
+            "t2",
+            EventData::Status {
+                status: Some(Status {
+                    state: "working".into(),
+                    app: String::new(),
+                    kind: None,
+                    msg: String::new(),
+                    progress: None,
+                    title: String::new(),
+                }),
+                status_ms: Some(123_456),
+                records: Default::default(),
+                reported: true,
+            },
+        ));
+        assert_eq!(s.get("t2").unwrap().status_ms, Some(123_456));
+        s.apply(&event(
+            14,
+            "t2",
+            EventData::Status {
+                status: None,
+                status_ms: None,
+                records: Default::default(),
+                reported: false,
+            },
+        ));
+        assert_eq!(s.get("t2").unwrap().status_ms, None);
+
+        s.apply(&event(
+            15,
             "t1",
             EventData::Finished(Ending {
                 reason: Some("exited".into()),
@@ -172,7 +222,7 @@ mod tests {
         ));
         assert!(!s.get("t1").unwrap().is_live());
 
-        s.apply(&event(14, "t1", EventData::Removed));
+        s.apply(&event(16, "t1", EventData::Removed));
         assert!(s.get("t1").is_none());
 
         // stale events are ignored

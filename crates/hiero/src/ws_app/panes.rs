@@ -680,9 +680,9 @@ impl WsApp {
         self.focused_view().is_some_and(|v| v.parser.screen().win32_input_mode())
     }
 
-    /// The terminal address recorded for a pane.
+    /// The terminal address recorded for a pane (visible or hidden).
     pub(super) fn terminal_of(&self, pane: &str) -> Option<String> {
-        self.doc.pane(pane).and_then(|(_, _, p)| p.terminal.clone())
+        self.doc.any_pane(pane).and_then(|(_, _, p)| p.terminal.clone())
     }
 
     /// Apply edits to our copy right away (so the next key already sees them)

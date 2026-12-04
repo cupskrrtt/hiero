@@ -32,28 +32,13 @@ fn detect() -> Backend {
 
 #[cfg(unix)]
 fn detect() -> Backend {
-    if on_path("notify-send") {
+    if crate::paths::on_path("notify-send") {
         Backend::NotifySend
-    } else if is_wsl() && on_path("powershell.exe") {
+    } else if crate::paths::is_wsl() && crate::paths::on_path("powershell.exe") {
         Backend::Toast
     } else {
         Backend::None
     }
-}
-
-#[cfg(unix)]
-fn on_path(cmd: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).any(|d| d.join(cmd).is_file()))
-        .unwrap_or(false)
-}
-
-#[cfg(unix)]
-fn is_wsl() -> bool {
-    std::env::var_os("WSL_DISTRO_NAME").is_some()
-        || std::fs::read_to_string("/proc/sys/kernel/osrelease")
-            .map(|s| s.to_lowercase().contains("microsoft"))
-            .unwrap_or(false)
 }
 
 pub struct Alert {

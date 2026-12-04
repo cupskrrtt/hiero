@@ -5,25 +5,114 @@ use crate::workspace::{self, WsDoc, WsOp};
 use crate::ws_app::{Action, Out, Plan, WsApp};
 use crate::{config, keys, notify, ws_ui};
 use anyhow::Result;
+use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event as TermEvent, EventStream,
 };
 use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use crossterm::execute;
-use futures::StreamExt;
+use futures_core::Stream;
 use hc_client::{AttachParams, AttachStream, Client, ErrorKind, Filter, StreamMsg, WatchMsg, Watcher, endpoint};
-use ratatui::backend::CrosstermBackend;
-use ratatui::layout::Rect;
+use ratatui::backend::{Backend, ClearType, CrosstermBackend, WindowSize};
+use ratatui::layout::{Position, Rect, Size};
 use ratatui::style::Modifier;
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io::{BufWriter, Stdout};
+use std::io::Write;
 use std::path::PathBuf;
+use std::rc::Rc;
 
-/// `std::io::stdout()` is line-buffered with a 1 KB buffer, so a frame reached
-/// the console in dozens of small writes. Each is a WriteConsoleW on Windows,
-/// and conhost/ConPTY can paint between them: torn, half-old frames. A big
-/// buffer hands each frame over in as few writes as possible.
-type Term = ratatui::Terminal<CrosstermBackend<BufWriter<Stdout>>>;
+/// Shared byte sink for `CrosstermBackend` so `FrameBackend` can build an entire
+/// frame in one reusable buffer and write it to stdout in a single call.
+#[derive(Clone)]
+struct FrameSink(Rc<RefCell<Vec<u8>>>);
+
+impl Write for FrameSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Buffered `CrosstermBackend` that builds each whole frame in one `Vec<u8>`
+/// and defers `Show` until `set_cursor_position` has moved the cursor there.
+///
+/// `ratatui`'s `Terminal::draw` calls `show_cursor()` *before*
+/// `set_cursor_position()`, and `CrosstermBackend` flushes on both calls via
+/// `execute!`. Under Windows ConPTY that split frames across multiple
+/// `WriteConsoleW` calls and flashed the visible cursor over spinners and
+/// repainted cells before moving it back.
+struct FrameBackend {
+    inner: CrosstermBackend<FrameSink>,
+    buf: Rc<RefCell<Vec<u8>>>,
+    want_cursor: bool,
+}
+
+impl FrameBackend {
+    fn new() -> Self {
+        let buf = Rc::new(RefCell::new(Vec::with_capacity(1 << 16)));
+        Self { inner: CrosstermBackend::new(FrameSink(buf.clone())), buf, want_cursor: false }
+    }
+}
+
+impl Backend for FrameBackend {
+    type Error = std::io::Error;
+
+    fn draw<'a, I>(&mut self, content: I) -> std::io::Result<()>
+    where
+        I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+    {
+        self.inner.draw(content)
+    }
+
+    fn hide_cursor(&mut self) -> std::io::Result<()> {
+        self.want_cursor = false;
+        Ok(())
+    }
+
+    fn show_cursor(&mut self) -> std::io::Result<()> {
+        self.want_cursor = true;
+        Ok(())
+    }
+
+    fn get_cursor_position(&mut self) -> std::io::Result<Position> {
+        self.inner.get_cursor_position()
+    }
+
+    fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> std::io::Result<()> {
+        let pos = position.into();
+        crossterm::queue!(&mut self.inner, MoveTo(pos.x, pos.y))?;
+        if self.want_cursor {
+            crossterm::queue!(&mut self.inner, Show)?;
+        }
+        Ok(())
+    }
+
+    fn clear(&mut self) -> std::io::Result<()> {
+        self.inner.clear()
+    }
+
+    fn clear_region(&mut self, clear_type: ClearType) -> std::io::Result<()> {
+        self.inner.clear_region(clear_type)
+    }
+
+    fn size(&self) -> std::io::Result<Size> {
+        self.inner.size()
+    }
+
+    fn window_size(&mut self) -> std::io::Result<WindowSize> {
+        self.inner.window_size()
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+type Term = ratatui::Terminal<FrameBackend>;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, interval};
@@ -126,14 +215,14 @@ async fn pane_task(
 pub async fn run(config_error: Option<String>) -> Result<()> {
     let path = endpoint::socket_path();
     let mut watch = Watcher::spawn(path.clone(), Filter::default());
-    // init() sets up raw mode, the alternate screen and the panic hook; we draw through our own buffered terminal.
+    // init() sets up raw mode, the alternate screen and the panic hook; we draw through our own single-write frame buffer.
     drop(ratatui::init());
-    let mut term = Term::new(CrosstermBackend::new(BufWriter::with_capacity(1 << 20, std::io::stdout())))?;
+    let mut term = Term::new(FrameBackend::new())?;
     // ratatui's own panic hook restores raw mode and the screen but not the
-    // mouse; without this a crash leaves the shell printing mouse escapes.
+    // mouse or cursor; without this a crash leaves the shell without a cursor or printing mouse escapes.
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = execute!(std::io::stdout(), EndSynchronizedUpdate, DisableMouseCapture, DisableBracketedPaste);
+        let _ = execute!(std::io::stdout(), EndSynchronizedUpdate, Show, DisableMouseCapture, DisableBracketedPaste);
         previous(info);
     }));
     // Some Windows consoles refuse bracketed paste (pastes then arrive as keys); that's fine.
@@ -144,7 +233,7 @@ pub async fn run(config_error: Option<String>) -> Result<()> {
         execute!(std::io::stdout(), EnableMouseCapture)?;
     }
     let result = event_loop(&mut term, &mut watch, path, config_error).await;
-    let _ = execute!(std::io::stdout(), EndSynchronizedUpdate, DisableMouseCapture, DisableBracketedPaste);
+    let _ = execute!(std::io::stdout(), EndSynchronizedUpdate, Show, DisableMouseCapture, DisableBracketedPaste);
     ratatui::restore();
     result
 }
@@ -283,7 +372,7 @@ async fn event_loop(
                 app.anim_frame = app.anim_frame.wrapping_add(1);
                 dirty = true;
             }
-            ev = keys.next() => match ev {
+            ev = std::future::poll_fn(|cx| std::pin::Pin::new(&mut keys).poll_next(cx)) => match ev {
                 Some(Ok(TermEvent::Key(k))) if keys::is_input(k.kind) => {
                     dirty = true;
                     let k = keys::strip_altgr(k);
@@ -374,7 +463,12 @@ async fn event_loop(
         let _ = h.cmd.send(PaneCmd::Close);
         tasks.push(h.task);
     }
-    let _ = tokio::time::timeout(Duration::from_millis(350), futures::future::join_all(tasks)).await;
+    let _ = tokio::time::timeout(Duration::from_millis(350), async {
+        for task in tasks {
+            let _ = task.await;
+        }
+    })
+    .await;
     Ok(())
 }
 
@@ -424,6 +518,22 @@ fn dispatch_actions(
                     let (c, tx) = (c.clone(), tx.clone());
                     tokio::spawn(async move {
                         let _ = tx.send(Msg::Updated(workspace::update(&c, &ops).await));
+                    });
+                }
+                None => app.flash_error(NOT_CONNECTED),
+            },
+            Action::UpdateThenKill { ops, kill } => match client {
+                Some(c) => {
+                    let (c, tx) = (c.clone(), tx.clone());
+                    tokio::spawn(async move {
+                        let res = workspace::update(&c, &ops).await;
+                        let ok = res.is_ok();
+                        let _ = tx.send(Msg::Updated(res));
+                        if ok {
+                            for a in kill {
+                                kill_and_remove(&c, &a).await;
+                            }
+                        }
                     });
                 }
                 None => app.flash_error(NOT_CONNECTED),
@@ -548,7 +658,7 @@ fn handle_msg(
             tracing::debug!("load doc: {e}");
             app.flash_error(&format!("can't read workspaces: {e}"));
         }
-        Msg::Updated(Err(e)) => app.flash_error(&e),
+        Msg::Updated(Err(e)) => app.on_update_err(&e),
         Msg::Started { pane, result } => app.on_started(&pane, result),
         Msg::Opened { pane: id, attempt, addr, cols, rows, result } => match result {
             Ok(stream) if app.on_opened(&id, attempt, Ok((addr, cols, rows))) => {
@@ -571,22 +681,39 @@ fn handle_msg(
     }
 }
 
-/// Paint one frame to the outer terminal, wrapping in DEC mode 2026
-/// (synchronized output) so clear + redraw lands atomically on terminals that
-/// support it (Linux terminals and Windows Terminal; legacy Windows consoles
-/// ignore it safely).
-fn paint_frame(term: &mut Term, app: &WsApp, theme: &Theme, full_repaint: &mut bool) -> Result<()> {
-    let _ = crossterm::queue!(term.backend_mut(), BeginSynchronizedUpdate);
+/// Build one frame into `term`'s byte buffer and flush it to `out` in one write:
+/// hide cursor before any cell moves, paint the diff, then move the cursor to
+/// its target and show it (if requested), all wrapped in DEC mode 2026.
+fn render_frame_to<F>(term: &mut Term, full_repaint: &mut bool, out: &mut impl Write, render: F) -> Result<()>
+where
+    F: FnOnce(&mut ratatui::Frame),
+{
+    let b = term.backend_mut();
+    b.buf.borrow_mut().clear();
+    b.want_cursor = false;
+    crossterm::queue!(&mut b.inner, BeginSynchronizedUpdate, Hide)?;
     let res = (|| -> Result<()> {
         if *full_repaint {
             invalidate_screen(term);
             *full_repaint = false;
         }
-        term.draw(|f| ws_ui::draw(f, app, theme))?;
+        term.draw(render)?;
         Ok(())
     })();
-    let _ = execute!(term.backend_mut(), EndSynchronizedUpdate);
+    let b = term.backend_mut();
+    let _ = crossterm::queue!(&mut b.inner, EndSynchronizedUpdate);
+    let mut bytes = b.buf.borrow_mut();
+    out.write_all(&bytes)?;
+    out.flush()?;
+    bytes.clear();
     res
+}
+
+/// Paint one frame to the outer terminal in a single write, keeping the cursor
+/// hidden while cells repaint so it never flashes over spinners or borders.
+fn paint_frame(term: &mut Term, app: &WsApp, theme: &Theme, full_repaint: &mut bool) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    render_frame_to(term, full_repaint, &mut out, |f| ws_ui::draw(f, app, theme))
 }
 
 /// Make the next draw rewrite every cell in place, wiping stale cells without
@@ -693,9 +820,44 @@ async fn open_pane(c: Client, path: PathBuf, plan: Plan, attempt: u64, size: (u1
 
 #[cfg(test)]
 mod tests {
-    use super::invalidate_screen;
+    use super::{FrameBackend, invalidate_screen, render_frame_to};
     use ratatui::backend::{Backend, TestBackend};
     use ratatui::buffer::Cell;
+    use ratatui::layout::Rect;
+    use ratatui::{Terminal, TerminalOptions, Viewport};
+
+    #[test]
+    fn frame_hides_cursor_during_paint_and_moves_before_showing() {
+        let mut term = Terminal::with_options(
+            FrameBackend::new(),
+            TerminalOptions { viewport: Viewport::Fixed(Rect::new(0, 0, 10, 4)) },
+        )
+        .unwrap();
+        let mut full = false;
+        let mut bytes = Vec::new();
+        render_frame_to(&mut term, &mut full, &mut bytes, |f| {
+            f.render_widget("⠋", Rect::new(8, 0, 1, 1));
+            f.set_cursor_position((2, 3));
+        })
+        .unwrap();
+        let out = String::from_utf8(bytes).unwrap();
+        let sync_on = out.find("\x1b[?2026h").expect("begin sync");
+        let hide = out.find("\x1b[?25l").expect("hide cursor before paint");
+        let spinner = out.find("⠋").expect("spinner cell");
+        let move_cur = out.find("\x1b[4;3H").expect("move cursor to (2,3) 1-based");
+        let show = out.find("\x1b[?25h").expect("show cursor after move");
+        let sync_off = out.find("\x1b[?2026l").expect("end sync");
+        assert!(sync_on < hide && hide < spinner && spinner < move_cur && move_cur < show && show < sync_off, "{out:?}");
+
+        // A frame with no cursor leaves it hidden (no Show emitted).
+        let mut bytes = Vec::new();
+        render_frame_to(&mut term, &mut full, &mut bytes, |f| {
+            f.render_widget("⠙", Rect::new(8, 0, 1, 1));
+        })
+        .unwrap();
+        let out = String::from_utf8(bytes).unwrap();
+        assert!(out.contains("\x1b[?25l") && !out.contains("\x1b[?25h"), "{out:?}");
+    }
 
     #[test]
     fn invalidate_screen_rewrites_stale_cells_including_blanks() {

@@ -70,20 +70,97 @@ pub fn program_name(word: &str) -> &str {
     word.rsplit(['/', '\\']).next().unwrap_or(word)
 }
 
+/// Whether an executable named `cmd` sits on `PATH`.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn on_path(cmd: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).any(|d| d.join(cmd).is_file()))
+        .unwrap_or(false)
+}
+
+/// Whether this Unix process runs inside WSL.
+pub fn is_wsl() -> bool {
+    #[cfg(unix)]
+    {
+        std::env::var_os("WSL_DISTRO_NAME").is_some()
+            || std::fs::read_to_string("/proc/sys/kernel/osrelease")
+                .map(|s| s.to_lowercase().contains("microsoft"))
+                .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 /// Arguments as one shell line (a pane stores its command that way): words that
-/// need it are quoted, with single quotes on Unix and double quotes on Windows.
+/// need it are quoted, with single quotes on Unix and `cmd.exe /d /s /c`-safe
+/// double quotes on Windows.
 pub fn shell_join<S: AsRef<str>>(args: &[S]) -> String {
-    let plain = |a: &str| !a.is_empty() && a.chars().all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c) || (cfg!(windows) && c == '\\'));
-    let quote = |a: &str| {
-        if plain(a) {
-            a.to_string()
-        } else if cfg!(windows) {
-            format!("\"{}\"", a.replace('"', "\\\""))
-        } else {
-            format!("'{}'", a.replace('\'', "'\\''"))
+    let joined = args
+        .iter()
+        .map(|a| {
+            let a = a.as_ref();
+            if cfg!(windows) {
+                quote_win(a)
+            } else if !a.is_empty() && a.chars().all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c)) {
+                a.to_string()
+            } else {
+                format!("'{}'", a.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    // `cmd.exe /d /s /c` strips the first and last `"` when a line both starts
+    // and ends with `"`. Wrapping any quote-leading line in an extra pair ensures
+    // `/s` strips only the outer wrapper.
+    if cfg!(windows) && joined.starts_with('"') {
+        format!("\"{joined}\"")
+    } else {
+        joined
+    }
+}
+
+/// Quote one argument for Windows `cmd.exe /d /s /c` + Win32 `CommandLineToArgvW`.
+fn quote_win(a: &str) -> String {
+    if !a.is_empty() && a.chars().all(|c| c.is_ascii_alphanumeric() || "_@+=:,./-\\".contains(c)) {
+        return a.to_string();
+    }
+    let mut out = String::with_capacity(a.len() + 2);
+    out.push('"');
+    let mut slashes = 0usize;
+    for c in a.chars() {
+        match c {
+            '\\' => {
+                slashes += 1;
+                out.push('\\');
+            }
+            '"' => {
+                // Double preceding backslashes so Win32 argv keeps them literal,
+                // then emit `""` (literal `"` in Win32 argv, balanced quotes in cmd.exe).
+                for _ in 0..slashes {
+                    out.push('\\');
+                }
+                slashes = 0;
+                out.push_str("\"\"");
+            }
+            '%' => {
+                // Close quote, escape `%` with `^%` so cmd.exe skips env expansion, reopen.
+                slashes = 0;
+                out.push_str("\"^%\"");
+            }
+            _ => {
+                slashes = 0;
+                out.push(c);
+            }
         }
-    };
-    args.iter().map(|a| quote(a.as_ref())).collect::<Vec<_>>().join(" ")
+    }
+    // Trailing backslashes before the closing `"` must be doubled for Win32 argv.
+    for _ in 0..slashes {
+        out.push('\\');
+    }
+    out.push('"');
+    out
 }
 
 #[cfg(test)]
@@ -95,9 +172,41 @@ mod tests {
         assert_eq!(shell_join(&["nvim", "-c", "a/b.rs"]), "nvim -c a/b.rs");
         if cfg!(windows) {
             assert_eq!(shell_join(&["echo", "a b", ""]), r#"echo "a b" """#);
+            assert_eq!(
+                shell_join(&[r"C:\Program Files\Neovim\bin\nvim.exe", "a b"]),
+                r#"""C:\Program Files\Neovim\bin\nvim.exe" "a b"""#
+            );
+            assert_eq!(shell_join(&["echo", "%OS%"]), r#"echo ""^%"OS"^%"""#);
+            assert_eq!(shell_join(&["echo", r#"a\b\"c\"#]), r#"echo "a\b\\""c\\""#);
         } else {
             assert_eq!(shell_join(&["echo", "a b", "", "it's", "$HOME;ls"]), r#"echo 'a b' '' 'it'\''s' '$HOME;ls'"#);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shell_join_roundtrips_through_cmd_s_c() {
+        use std::os::windows::process::CommandExt;
+        // Run `cmd.exe /d /s /c` on a quoted executable path with spaces and tricky args,
+        // then inspect the exact Win32 argv received by the child process.
+        let line = shell_join(&[
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Environment]::GetCommandLineArgs() | Select-Object -Skip 5; #",
+            "a b",
+            "%OS%",
+            r#"c"d"#,
+            r"e\f\",
+        ]);
+        let out = std::process::Command::new("cmd.exe")
+            .raw_arg(format!("/d /s /c {line}"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let got: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect();
+        assert_eq!(got, vec!["a b", "%OS%", r#"c"d"#, r"e\f\"]);
     }
 
     #[test]

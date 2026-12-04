@@ -360,10 +360,10 @@ pub fn draw_vt(f: &mut Frame, parser: &vt100::Parser, inner: Rect, show_cursor: 
             }
         }
     }
-    if show_cursor && !screen.hide_cursor() {
+    if show_cursor && !screen.hide_cursor() && inner.width > 0 {
         let (r, c) = screen.cursor_position();
-        if r < inner.height && c < inner.width {
-            f.set_cursor_position((inner.x + c, inner.y + r));
+        if r < inner.height {
+            f.set_cursor_position((inner.x + c.min(inner.width - 1), inner.y + r));
         }
     }
 }

@@ -123,25 +123,7 @@ fn tab_right_spans(app: &WsApp, active: &crate::workspace::Tab, theme: &Theme) -
 
 /// Display width of the right-side cockpit ticker (matching [`tab_right_spans`]).
 fn tab_right_width(app: &WsApp, active: &crate::workspace::Tab) -> u16 {
-    let mut w = 0u16;
-    let (working, _, _) = app.status_counts();
-    if working > 0 {
-        let spin = SPINNER[app.anim_frame % SPINNER.len()];
-        w += Span::raw(format!(" {spin} {working} ")).width() as u16;
-    }
-    if let Some((p, ws, extra)) = app.attention_summary() {
-        let more = if extra > 0 { format!(" +{extra}") } else { String::new() };
-        w += Span::raw(format!(" ◐ {p} › {ws}{more} ")).width() as u16 + 1;
-    }
-    if !active.hidden.is_empty() {
-        w += Span::raw(format!(" {} hidden ", active.hidden.len())).width() as u16 + 1;
-    }
-    if app.zoomed() {
-        let panes = active.layout.panes();
-        let idx = panes.iter().position(|p| p.id == active.focus).map(|i| i + 1).unwrap_or(1);
-        w += Span::raw(format!(" zoom {idx}/{} ", panes.len())).width() as u16 + 1;
-    }
-    w
+    tab_right_spans(app, active, &Theme::default()).iter().map(|s| s.width() as u16).sum()
 }
 
 /// Which slice `start..end` of tabs fits in the tab strip, keeping the active tab visible.

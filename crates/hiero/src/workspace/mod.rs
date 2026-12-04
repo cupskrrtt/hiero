@@ -203,6 +203,18 @@ impl WsDoc {
         })
     }
 
+    /// Find a pane anywhere in the document, including hidden panes.
+    pub fn any_pane(&self, id: &str) -> Option<(&Workspace, &Tab, &Pane)> {
+        self.all_workspaces().find_map(|w| {
+            w.tabs.iter().find_map(|t| {
+                t.layout
+                    .find(id)
+                    .or_else(|| t.hidden.iter().find(|p| p.id == id))
+                    .map(|p| (w, t, p))
+            })
+        })
+    }
+
     /// Whether some workspace still has this pane, on screen or hidden.
     pub fn has_pane(&self, id: &str) -> bool {
         self.all_workspaces().any(|w| w.all_panes().iter().any(|p| p.id == id))
@@ -314,9 +326,12 @@ pub fn project_status(p: &Project, set: &TerminalSet) -> WsStatus {
     p.workspaces.iter().map(|w| workspace_status(w, set)).max().unwrap_or(WsStatus::None)
 }
 
-/// Read-modify-write with retries when another writer got there first. If an
-/// op is refused nothing is written.
-pub async fn update(c: &Client, ops: &[WsOp]) -> Result<WsDoc, String> {
+/// Read-modify-write with retries when another writer got there first. The
+/// closure runs against each freshly loaded document so planned ops stay valid.
+pub async fn update_with<T>(
+    c: &Client,
+    mut f: impl FnMut(&mut WsDoc) -> Result<T, String>,
+) -> Result<(WsDoc, T), String> {
     // Several writers at once is normal (a debug session opens many panes
     // while the UI records their terminals): retry, spread out a little.
     for attempt in 0..30u64 {
@@ -326,17 +341,23 @@ pub async fn update(c: &Client, ops: &[WsOp]) -> Result<WsDoc, String> {
         }
         let cur = c.doc_get(DOC_NAME).await.map_err(|e| e.to_string())?;
         let mut doc = WsDoc::from_value(&cur.value)?;
-        for op in ops {
-            apply(&mut doc, op)?;
-        }
+        let out = f(&mut doc)?;
         let value = serde_json::to_value(&doc).map_err(|e| e.to_string())?;
         match c.doc_set(DOC_NAME, &value, cur.version).await {
-            Ok(set) => return Ok(WsDoc { version: set.version, ..doc }),
+            Ok(set) => return Ok((WsDoc { version: set.version, ..doc }, out)),
             Err(e) if e.is_kind(ErrorKind::Conflict) => continue,
             Err(e) => return Err(e.to_string()),
         }
     }
     Err("the workspace list kept changing underneath; try again".into())
+}
+
+/// Read-modify-write with retries when another writer got there first. If an
+/// op is refused nothing is written.
+pub async fn update(c: &Client, ops: &[WsOp]) -> Result<WsDoc, String> {
+    update_with(c, |doc| ops.iter().try_for_each(|op| apply(doc, op)))
+        .await
+        .map(|(doc, ())| doc)
 }
 
 pub async fn load(c: &Client) -> Result<WsDoc, String> {

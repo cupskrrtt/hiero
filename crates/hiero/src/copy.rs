@@ -477,7 +477,7 @@ pub fn to_clipboard(text: &str) {
     let mut out = std::io::stdout();
     let _ = out.write_all(osc52(text).as_bytes());
     let _ = out.flush();
-    if cfg!(windows) || std::env::var_os("WSL_DISTRO_NAME").is_some() {
+    if cfg!(windows) || crate::paths::is_wsl() {
         // clip.exe takes UTF-16LE (UTF-8 comes out as mojibake). No byte
         // order mark: it would stay in the clipboard as a U+FEFF.
         let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
@@ -486,7 +486,7 @@ pub fn to_clipboard(text: &str) {
         && let Some((prog, args)) = unix_clipboard_cmd(
             std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()),
             std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()),
-            on_path,
+            crate::paths::on_path,
         )
     {
         spawn_clipboard(prog, args, text.as_bytes().to_vec());
@@ -532,12 +532,6 @@ fn unix_clipboard_cmd(
         }
     }
     None
-}
-
-fn on_path(cmd: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).any(|d| d.join(cmd).is_file()))
-        .unwrap_or(false)
 }
 
 /// `text` as an OSC 52 sequence that puts it on the clipboard.

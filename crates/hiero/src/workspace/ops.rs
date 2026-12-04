@@ -382,10 +382,14 @@ pub fn apply(doc: &mut WsDoc, op: &WsOp) -> Result<(), String> {
             }
         }
         WsOp::SetTerminal { pane, terminal } => {
-            let (pi, wi, ti) = pane_tab_ix(doc, pane)?;
-            if let Some(p) = doc.projects[pi].workspaces[wi].tabs[ti].layout.find_mut(pane) {
-                p.terminal = terminal.clone();
-            }
+            let found = doc
+                .projects
+                .iter_mut()
+                .flat_map(|p| p.workspaces.iter_mut())
+                .flat_map(|w| w.tabs.iter_mut())
+                .find_map(|t| t.layout.find_mut(pane).or_else(|| t.hidden.iter_mut().find(|p| &p.id == pane)));
+            let p = found.ok_or_else(|| format!("no pane with id {pane}"))?;
+            p.terminal = terminal.clone();
         }
         WsOp::SetCwd { pane, cwd } => {
             let tabs = doc.projects.iter_mut().flat_map(|p| p.workspaces.iter_mut()).flat_map(|w| w.tabs.iter_mut());

@@ -357,7 +357,7 @@ impl WsApp {
             if self.starting.contains(pane) {
                 continue;
             }
-            let Some((w, _, _)) = self.doc.pane(pane) else { continue };
+            let Some((w, _, _)) = self.doc.any_pane(pane) else { continue };
             let ws = w.id.clone();
             let old = self.pane_terminals(std::slice::from_ref(pane));
             let on_screen = self.open.as_deref() == Some(ws.as_str()) && self.on_screen(pane);
@@ -375,26 +375,28 @@ impl WsApp {
         }
     }
 
-    /// Delete a project or workspace; with `kill` its terminals end first.
+    /// Delete a project or workspace; with `kill` its terminals end after the delete succeeds.
     pub(super) fn delete(&mut self, id: String, kill: bool) {
         let terminals = if kill { self.terminals_of(&id) } else { vec![] };
         let op = if self.doc.project(&id).is_some() { WsOp::DeleteProject { id } } else { WsOp::DeleteWorkspace { id } };
-        if !terminals.is_empty() {
-            self.actions.push(Action::Kill(terminals));
+        if terminals.is_empty() {
+            self.actions.push(Action::Update(vec![op]));
+        } else {
+            self.actions.push(Action::UpdateThenKill { ops: vec![op], kill: terminals });
         }
-        self.actions.push(Action::Update(vec![op]));
     }
 
-    /// End the programs, then drop the pane or tab from the document.
+    /// Drop the pane or tab from the document, then end its programs.
     pub(super) fn close_with(&mut self, terminals: Vec<String>, op: WsOp) {
         if let Err(e) = self.check(std::slice::from_ref(&op)) {
             return self.flash_error(&e);
         }
         self.zoom = None;
-        if !terminals.is_empty() {
-            self.actions.push(Action::Kill(terminals));
+        if terminals.is_empty() {
+            self.actions.push(Action::Update(vec![op]));
+        } else {
+            self.actions.push(Action::UpdateThenKill { ops: vec![op], kill: terminals });
         }
-        self.actions.push(Action::Update(vec![op]));
     }
 
     /// Check the form against the document first, so mistakes show up inside
@@ -516,7 +518,7 @@ pub fn complete_dir(raw: &str) -> Option<String> {
     let mut matches: Vec<String> = std::fs::read_dir(dir)
         .ok()?
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| e.path().is_dir())
         .filter_map(|e| e.file_name().into_string().ok())
         .filter(|name| name.starts_with(prefix) && (!name.starts_with('.') || prefix.starts_with('.')))
         .collect();
@@ -534,7 +536,7 @@ pub fn complete_dir(raw: &str) -> Option<String> {
     });
     let chosen = if common.len() > prefix.len() { common } else { matches[0].as_str() };
     let mut full = dir.join(chosen).to_string_lossy().into_owned();
-    if matches.len() == 1 || chosen == matches[0] {
+    if matches.len() == 1 || common.len() <= prefix.len() {
         full.push(std::path::MAIN_SEPARATOR);
     }
     Some(full)

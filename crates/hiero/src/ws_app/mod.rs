@@ -87,6 +87,8 @@ impl Plan {
 pub enum Action {
     LoadDoc,
     Update(Vec<WsOp>),
+    /// Apply document ops and, only if the write succeeds, kill and remove these terminals.
+    UpdateThenKill { ops: Vec<WsOp>, kill: Vec<String> },
     /// Close the pane's attach stream (the program keeps running).
     Detach(String),
     /// Start or attach, then stream into a pane of this many inner cells.
@@ -153,7 +155,7 @@ pub fn fate(t: Option<&Terminal>) -> Fate {
 /// old one still runs.
 pub fn plan(doc: &WsDoc, set: &TerminalSet, ws_id: &str, pane_id: &str, fresh: bool) -> Option<Plan> {
     let (project, w) = doc.workspace(ws_id)?;
-    let pane = w.panes().into_iter().find(|p| p.id == pane_id)?;
+    let pane = w.all_panes().into_iter().find(|p| p.id == pane_id)?;
     if !fresh && let Some(addr) = &pane.terminal {
         match fate(set.get(addr)) {
             Fate::Running => return Some(Plan::Attach { pane: pane.id.clone(), addr: addr.clone() }),
@@ -544,14 +546,14 @@ impl WsApp {
         self.doc.pane(id).map(|(_, _, p)| workspace::pane_status(p, &self.set)).unwrap_or(WsStatus::None)
     }
 
-    /// Live `herdr-core` terminal backing pane `id`, if any.
+    /// Live `herdr-core` terminal backing pane `id` (visible or hidden), if any.
     pub fn pane_terminal(&self, id: &str) -> Option<&Terminal> {
         let addr = self
             .slots
             .get(id)
             .and_then(|s| s.view.as_ref())
             .map(|v| v.addr.as_str())
-            .or_else(|| self.doc.pane(id).and_then(|(_, _, p)| p.terminal.as_deref()))?;
+            .or_else(|| self.doc.any_pane(id).and_then(|(_, _, p)| p.terminal.as_deref()))?;
         let t = self.set.terminals.get(addr)?;
         t.is_live().then_some(t)
     }
@@ -707,8 +709,9 @@ impl WsApp {
                 Vec::new()
             }
             WatchMsg::Event(e) => {
-                if let EventData::Doc { name, .. } = &e.data
+                if let EventData::Doc { name, version } = &e.data
                     && name == workspace::DOC_NAME
+                    && *version > self.doc.version
                 {
                     self.actions.push(Action::LoadDoc);
                 }
@@ -763,6 +766,11 @@ impl WsApp {
         }
         if !self.loaded {
             self.loaded = true;
+            // If the watcher snapshot arrived before the doc, establish the
+            // status baseline now so pre-existing done/blocked workspaces don't alert.
+            if self.synced {
+                self.last_status = self.statuses();
+            }
             match self.restore.take().filter(|id| self.doc.workspace(id).is_some()) {
                 Some(id) => self.select_and_open(&id),
                 None => self.focus = if self.sidebar_hidden { Focus::Workspace } else { Focus::Sidebar },
@@ -797,6 +805,13 @@ impl WsApp {
 
     pub fn flash_info(&mut self, msg: &str) {
         self.flash = Some(Flash { msg: msg.into(), error: false, at: Instant::now() });
+    }
+
+    /// A document update failed: show the error and reload so any optimistic
+    /// local edits revert to the core's state.
+    pub fn on_update_err(&mut self, msg: &str) {
+        self.flash_error(msg);
+        self.actions.push(Action::LoadDoc);
     }
 
     /// The message to show now, and whether it is an error.

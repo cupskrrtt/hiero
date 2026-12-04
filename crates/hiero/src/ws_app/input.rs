@@ -286,8 +286,15 @@ impl WsApp {
         self.select_and_open(ws_id);
         self.zoom = None;
         let mut ops = Vec::new();
-        if self.doc.workspace(ws_id).is_some_and(|(_, w)| w.active_tab != tab_idx) {
-            ops.push(WsOp::SetActiveTab { workspace: ws_id.to_string(), index: tab_idx });
+        if let Some((_, w)) = self.doc.workspace(ws_id) {
+            if w.active_tab != tab_idx {
+                ops.push(WsOp::SetActiveTab { workspace: ws_id.to_string(), index: tab_idx });
+            }
+            if let Some(t) = w.tabs.get(tab_idx)
+                && t.hidden.iter().any(|p| p.id == pane_id)
+            {
+                ops.push(WsOp::Unhide { tab: t.id.clone() });
+            }
         }
         ops.push(WsOp::SetFocus { pane: pane_id.to_string() });
         self.edit_all(ops);

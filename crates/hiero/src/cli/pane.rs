@@ -119,11 +119,19 @@ pub async fn run(cmd: PaneCmd) -> Result<()> {
                 no_focus,
                 reuse,
             };
-            let (ops, id, old) = workspace::plan_split(&doc, &target, &new_id("n"), &req).map_err(anyhow::Error::msg)?;
-            if old.is_some() && own.as_deref() == Some(id.as_str()) {
-                anyhow::bail!("can't reuse the pane this runs in");
-            }
-            workspace::update(&hc, &ops).await.map_err(anyhow::Error::msg)?;
+            let new_pane_id = new_id("n");
+            let (_, (id, old)) = workspace::update_with(&hc, |doc| {
+                let (ops, id, old) = workspace::plan_split(doc, &target, &new_pane_id, &req)?;
+                if old.is_some() && own.as_deref() == Some(id.as_str()) {
+                    return Err("can't reuse the pane this runs in".into());
+                }
+                for op in &ops {
+                    workspace::apply(doc, op)?;
+                }
+                Ok((id, old))
+            })
+            .await
+            .map_err(anyhow::Error::msg)?;
             if let Some(addr) = old {
                 ws_tui::kill_and_remove(&hc, &addr).await;
             }
@@ -196,6 +204,16 @@ pub async fn run(cmd: PaneCmd) -> Result<()> {
     Ok(())
 }
 
+/// The terminal address to check for a saved pane being restored: prefer the
+/// live record in the tab's `hidden` list (which reflects background starts or
+/// restarts after the layout was saved), falling back to the saved snapshot.
+fn saved_pane_terminal<'a>(doc: &'a workspace::WsDoc, tab: &str, saved: &'a workspace::Pane) -> Option<&'a str> {
+    doc.tab(tab)
+        .and_then(|(_, t)| t.hidden.iter().find(|h| h.id == saved.id))
+        .and_then(|h| h.terminal.as_deref())
+        .or(saved.terminal.as_deref())
+}
+
 async fn restore_layout(hc: &Client, doc: &workspace::WsDoc, json: &str) -> Result<()> {
     #[derive(serde::Deserialize)]
     struct Saved {
@@ -210,7 +228,7 @@ async fn restore_layout(hc: &Client, doc: &workspace::WsDoc, json: &str) -> Resu
         if doc.pane(&p.id).is_some() {
             continue;
         }
-        let live = match &p.terminal {
+        let live = match saved_pane_terminal(doc, &saved.tab, &p) {
             Some(addr) => hc.get(addr).await.is_ok_and(|t| t.state == hc_client::TerminalState::Live),
             None => false,
         };
@@ -306,7 +324,23 @@ fn write_utf8(out: &mut impl std::io::Write, pending: &mut Vec<u8>) -> std::io::
 
 #[cfg(test)]
 mod tests {
-    use super::{sort_dedup_last, write_utf8};
+    use super::{saved_pane_terminal, sort_dedup_last, write_utf8};
+    use crate::workspace::{Dir, Pane, WsDoc, WsOp, apply};
+
+    #[test]
+    fn saved_pane_terminal_prefers_current_hidden_record() {
+        let mut doc = WsDoc::default();
+        apply(&mut doc, &WsOp::AddProject { id: "p1".into(), name: "p".into(), root: "/".into() }).unwrap();
+        apply(&mut doc, &WsOp::AddWorkspace {
+            project: "p1".into(), id: "w1".into(), name: "w".into(), folder: "/".into(),
+            tab_id: "t1".into(), pane_id: "n1".into(),
+        }).unwrap();
+        apply(&mut doc, &WsOp::SplitPane { pane: "n1".into(), dir: Dir::Horizontal, new_id: "n2".into() }).unwrap();
+        let saved_n2 = Pane::shell("n2"); // terminal was None when layout was saved
+        apply(&mut doc, &WsOp::HideOthers { pane: "n1".into() }).unwrap();
+        apply(&mut doc, &WsOp::SetTerminal { pane: "n2".into(), terminal: Some("t99".into()) }).unwrap();
+        assert_eq!(saved_pane_terminal(&doc, "t1", &saved_n2), Some("t99"));
+    }
 
     #[test]
     fn sort_dedup_last_removes_non_adjacent_duplicates_and_keeps_own_last() {

@@ -826,7 +826,7 @@ fn commit(a: &mut WsApp) -> Vec<WsOp> {
     let mut rest = Vec::new();
     for act in std::mem::take(&mut a.actions) {
         match act {
-            Action::Update(o) => ops.extend(o),
+            Action::Update(o) | Action::UpdateThenKill { ops: o, .. } => ops.extend(o),
             other => rest.push(other),
         }
     }
@@ -1339,16 +1339,15 @@ fn delete_asks_about_the_terminals() {
     a.actions.clear();
     a.focus = Focus::Sidebar;
     a.sel = "w1".into();
-    // y: end the terminals, then delete.
+    // y: delete, then end the terminals only once the write succeeds.
     a.on_key(key('D'));
     a.on_key(key('y'));
     let acts = std::mem::take(&mut a.actions);
-    let Action::Kill(addrs) = &acts[0] else { panic!("{acts:?}") };
-    let mut addrs = addrs.clone();
+    let [Action::UpdateThenKill { ops, kill }] = &acts[..] else { panic!("{acts:?}") };
+    let mut addrs = kill.clone();
     addrs.sort();
     assert_eq!(addrs, ["t-n-w1", "t-x1", "t-x2"]);
-    assert!(matches!(&acts[1], Action::Update(ops) if ops == &[WsOp::DeleteWorkspace { id: "w1".into() }]));
-    assert_eq!(acts.len(), 2);
+    assert_eq!(ops, &[WsOp::DeleteWorkspace { id: "w1".into() }]);
     // k: only delete.
     a.on_key(key('D'));
     a.on_key(key('k'));
@@ -1359,13 +1358,13 @@ fn delete_asks_about_the_terminals() {
         a.on_key(c);
         assert!(a.dialog.is_none() && a.actions.is_empty());
     }
-    // A project kills the terminals of all its workspaces.
+    // A project kills the terminals of all its workspaces after deleting.
     a.sel = "p1".into();
     a.on_key(key('D'));
     a.on_key(key('y'));
     let acts = std::mem::take(&mut a.actions);
-    assert!(matches!(&acts[0], Action::Kill(v) if v.len() == 3));
-    assert!(matches!(&acts[1], Action::Update(ops) if ops == &[WsOp::DeleteProject { id: "p1".into() }]));
+    assert!(matches!(&acts[..], [Action::UpdateThenKill { ops, kill }]
+        if kill.len() == 3 && ops == &[WsOp::DeleteProject { id: "p1".into() }]));
     // `k` means nothing in other questions.
     a.focus = Focus::Workspace;
     a.on_key(ctrl_space());
@@ -1436,8 +1435,8 @@ fn closing_a_pane_asks_then_kills_and_closes() {
 
     pk(&mut a, 'x');
     a.on_key(key('y'));
-    assert!(matches!(&a.actions[..], [Action::Kill(t), Action::Update(ops)]
-        if t == &["t77".to_string()] && ops == &[WsOp::ClosePane { pane: f.clone() }]), "{:?}", a.actions);
+    assert!(matches!(&a.actions[..], [Action::UpdateThenKill { ops, kill }]
+        if kill == &["t77".to_string()] && ops == &[WsOp::ClosePane { pane: f.clone() }]), "{:?}", a.actions);
     commit(&mut a);
     // The pane is gone and its stream closes; the focus moved on.
     assert!(a.actions.iter().any(|x| matches!(x, Action::Detach(p) if *p == f)));
@@ -1492,8 +1491,8 @@ fn closing_a_tab_kills_all_its_terminals() {
     let Some(Dialog::Confirm { message, .. }) = &a.dialog else { panic!() };
     assert!(message.contains("3 pane"), "{message}");
     a.on_key(key('y'));
-    let [Action::Kill(t), Action::Update(ops)] = &a.actions[..] else { panic!("{:?}", a.actions) };
-    assert_eq!(t, &["t0".to_string(), "t1".to_string()]);
+    let [Action::UpdateThenKill { ops, kill }] = &a.actions[..] else { panic!("{:?}", a.actions) };
+    assert_eq!(kill, &["t0".to_string(), "t1".to_string()]);
     assert_eq!(ops, &[WsOp::CloseTab { id: tab }]);
 }
 
@@ -2578,4 +2577,119 @@ fn an_older_doc_arriving_late_does_not_replace_a_newer_one() {
     a.on_watch(&WatchMsg::Disconnected { error: "gone".into() });
     a.on_doc(WsDoc { version: 1, ..WsDoc::default() });
     assert!(a.doc.projects.is_empty());
+}
+
+#[test]
+fn snapshot_before_first_doc_does_not_fire_stale_alerts() {
+    let mut a = WsApp::new(Prefix::Space, None);
+    let mut doc = WsDoc::default();
+    add_project(&mut doc, "p1", "app");
+    add_ws(&mut doc, "p1", "w1", "web");
+    apply(&mut doc, &WsOp::SetTerminal { pane: "n-w1".into(), terminal: Some("t1".into()) }).unwrap();
+
+    // Watcher snapshot arrives before the doc has loaded, with w1 already done.
+    assert!(a.on_watch(&WatchMsg::Snapshot {
+        seq: 1,
+        terminals: vec![agent_term("t1", "done", None, "finished", None, 1000)],
+    }).is_empty());
+    a.on_doc(doc);
+
+    // An unrelated terminal creation must not fire a stale alert for w1.
+    let alerts = a.on_watch(&WatchMsg::Event(hc_client::Event {
+        seq: 2,
+        terminal: Some("t2".into()),
+        data: EventData::Created(Box::new(terminal("t2", true))),
+    }));
+    assert!(alerts.is_empty(), "expected no stale alerts, got {} alerts", alerts.len());
+}
+
+#[test]
+fn inbox_enter_on_hidden_pane_unhides_and_focuses_it() {
+    let mut a = app();
+    let mut doc = a.doc.clone();
+    apply(&mut doc, &WsOp::SplitPane { pane: "n-w1".into(), dir: Dir::Horizontal, new_id: "n-hidden".into() }).unwrap();
+    apply(&mut doc, &WsOp::SetTerminal { pane: "n-hidden".into(), terminal: Some("t-hid".into()) }).unwrap();
+    apply(&mut doc, &WsOp::HideOthers { pane: "n-w1".into() }).unwrap();
+    a.on_doc(doc);
+    a.on_watch(&WatchMsg::Snapshot {
+        seq: 1,
+        terminals: vec![agent_term("t-hid", "blocked", Some("permission"), "approve?", None, 2000)],
+    });
+    a.actions.clear();
+
+    pk(&mut a, 'i');
+    a.on_key(code(KeyCode::Enter));
+    assert!(a.dialog.is_none());
+    let ops = commit(&mut a);
+    assert!(ops.iter().any(|op| matches!(op, WsOp::Unhide { .. })), "{ops:?}");
+    assert!(ops.iter().any(|op| matches!(op, WsOp::SetFocus { pane } if pane == "n-hidden")), "{ops:?}");
+    assert_eq!(a.focused_pane().as_deref(), Some("n-hidden"));
+}
+
+#[test]
+fn restart_panes_also_restarts_hidden_panes() {
+    let mut a = app();
+    let mut doc = a.doc.clone();
+    apply(&mut doc, &WsOp::SplitPane { pane: "n-w1".into(), dir: Dir::Horizontal, new_id: "n-hid".into() }).unwrap();
+    apply(&mut doc, &WsOp::SetTerminal { pane: "n-hid".into(), terminal: Some("t-hid".into()) }).unwrap();
+    apply(&mut doc, &WsOp::HideOthers { pane: "n-w1".into() }).unwrap();
+    a.on_doc(doc);
+    a.on_watch(&WatchMsg::Snapshot {
+        seq: 1,
+        terminals: vec![terminal("t-hid", true)],
+    });
+    a.actions.clear();
+
+    a.restart_panes(&["n-hid".into()]);
+    assert!(a.actions.iter().any(|x| matches!(x, Action::Start { pane, .. } if pane == "n-hid")), "{:?}", a.actions);
+    assert!(a.actions.iter().any(|x| matches!(x, Action::Kill(v) if v == &["t-hid".to_string()])), "{:?}", a.actions);
+}
+
+#[test]
+fn failed_update_requests_doc_reload_and_stale_doc_events_are_skipped() {
+    let mut a = app();
+    let mut doc = a.doc.clone();
+    doc.version = 5;
+    a.on_doc(doc);
+    a.actions.clear();
+
+    a.on_update_err("conflict");
+    assert!(a.current_flash().is_some_and(|(m, err)| err && m == "conflict"));
+    assert!(a.actions.iter().any(|x| matches!(x, Action::LoadDoc)));
+    a.actions.clear();
+
+    // Same-version doc event (our own write) skips redundant LoadDoc; newer triggers it.
+    a.on_watch(&WatchMsg::Event(hc_client::Event {
+        seq: 10,
+        terminal: None,
+        data: EventData::Doc { name: workspace::DOC_NAME.into(), version: 5 },
+    }));
+    assert!(!a.actions.iter().any(|x| matches!(x, Action::LoadDoc)));
+    a.on_watch(&WatchMsg::Event(hc_client::Event {
+        seq: 11,
+        terminal: None,
+        data: EventData::Doc { name: workspace::DOC_NAME.into(), version: 6 },
+    }));
+    assert!(a.actions.iter().any(|x| matches!(x, Action::LoadDoc)));
+}
+
+#[test]
+fn complete_dir_stops_at_common_prefix_before_entering_first_match() {
+    let root = std::env::temp_dir().join(format!("hiero-complete-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("api")).unwrap();
+    std::fs::create_dir_all(root.join("api-v2")).unwrap();
+    std::fs::create_dir_all(root.join("zeta")).unwrap();
+
+    // Typing `a` completes to the common prefix `api` without a trailing separator.
+    let first = dialogs::complete_dir(&root.join("a").to_string_lossy()).unwrap();
+    assert_eq!(first, root.join("api").to_string_lossy());
+    // Pressing Ctrl+N again at `api` enters `api/` (first match).
+    let second = dialogs::complete_dir(&first).unwrap();
+    assert_eq!(second, format!("{}{}", root.join("api").to_string_lossy(), std::path::MAIN_SEPARATOR));
+    // A unique match appends the separator immediately.
+    let unique = dialogs::complete_dir(&root.join("z").to_string_lossy()).unwrap();
+    assert_eq!(unique, format!("{}{}", root.join("zeta").to_string_lossy(), std::path::MAIN_SEPARATOR));
+
+    let _ = std::fs::remove_dir_all(&root);
 }

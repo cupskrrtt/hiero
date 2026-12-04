@@ -1235,3 +1235,61 @@ async fn update_refuses_to_write_over_an_unreadable_doc() {
     assert!(super::load(&client).await.is_err());
     assert!(!wrote.load(std::sync::atomic::Ordering::SeqCst), "nothing may be written");
 }
+
+#[tokio::test]
+async fn update_with_replans_sized_split_after_conflict() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (ours, theirs) = tokio::io::duplex(64 * 1024);
+    let (r, w) = tokio::io::split(ours);
+    let (client, _) = hc_client::Client::from_parts(r, w, false);
+
+    // Fake core: first doc.get returns 1 pane (v1); first doc.set conflicts and
+    // simulates another writer having already added pane "peer" in the same split (v2).
+    let mut v1 = base();
+    let v1_json = serde_json::to_value(&v1).unwrap();
+    ok(&mut v1, split_op("w1-p", Dir::Horizontal, "peer"));
+    let v2_json = serde_json::to_value(&v1).unwrap();
+
+    tokio::spawn(async move {
+        let (tr, mut tw) = tokio::io::split(theirs);
+        let mut lines = BufReader::new(tr).lines();
+        let mut version = 1u64;
+        let mut current = v1_json;
+        while let Ok(Some(l)) = lines.next_line().await {
+            let req: Value = serde_json::from_str(&l).unwrap();
+            let id = req["id"].clone();
+            let reply = match req["method"].as_str().unwrap() {
+                "doc.get" => json!({"jsonrpc": "2.0", "id": id, "result": {"value": current, "version": version}}),
+                "doc.set" if version == 1 => {
+                    version = 2;
+                    current = v2_json.clone();
+                    json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": "conflict", "data": {"kind": "conflict"}}})
+                }
+                "doc.set" => {
+                    version += 1;
+                    current = req["params"]["value"].clone();
+                    json!({"jsonrpc": "2.0", "id": id, "result": {"version": version}})
+                }
+                other => panic!("unexpected {other}"),
+            };
+            let mut out = serde_json::to_vec(&reply).unwrap();
+            out.push(b'\n');
+            tw.write_all(&out).await.unwrap();
+        }
+    });
+
+    let req = SplitRequest { size: Some(30), ..req(Dir::Horizontal) };
+    let (doc, id) = super::update_with(&client, |d| {
+        let (ops, id, _) = plan_split(d, "w1-p", "mine", &req)?;
+        for op in &ops {
+            apply(d, op)?;
+        }
+        Ok(id)
+    })
+    .await
+    .expect("replanning inside update_with must survive concurrent split");
+    assert_eq!(id, "mine");
+    let Layout::Split { children, sizes, .. } = &doc.tab("w1-t").unwrap().1.layout else { panic!() };
+    assert_eq!(children.len(), 3);
+    assert_eq!(sizes.len(), 3);
+}

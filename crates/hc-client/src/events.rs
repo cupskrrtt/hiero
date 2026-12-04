@@ -53,6 +53,7 @@ pub enum EventData {
     Removed,
     Status {
         status: Option<Status>,
+        status_ms: Option<u64>,
         records: BTreeMap<String, Status>,
         reported: bool,
     },
@@ -135,6 +136,7 @@ impl Event {
             },
             "status" => EventData::Status {
                 status: field(&mut d, "status")?,
+                status_ms: field(&mut d, "status_ms")?,
                 records: field(&mut d, "records")?,
                 reported: field(&mut d, "reported")?,
             },

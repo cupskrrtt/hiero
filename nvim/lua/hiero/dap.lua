@@ -46,12 +46,14 @@ local function log_path()
 end
 
 -- The tab's layout from before a session, also on disk: if this nvim dies
--- mid-session, the next one in the pane puts it back.
+-- mid-session, the next one in the pane puts it back. Uses `state` (persistent
+-- across restarts; `run` is a per-process random temp dir on Windows).
 local function layout_path()
-  return vim.fn.stdpath("run") .. "/hiero-dap-" .. own_pane() .. ".layout"
+  return vim.fn.stdpath("state") .. "/hiero-dap-" .. own_pane() .. ".layout"
 end
 
 local function write_file(path, text)
+  vim.fn.mkdir(vim.fn.fnamemodify(path, ":h"), "p")
   local f = io.open(path, "w")
   if f then
     f:write(text)
@@ -280,12 +282,17 @@ end
 -- Watches: kept here, so they outlive panels and sessions. Each entry is
 -- re-evaluated on every stop and frame change.
 local watches = {}
+local watch_gen = 0
 
 send_watches = function(addr)
+  watch_gen = watch_gen + 1
+  local gen = watch_gen
   local s = require("dap").session()
   local results = {}
   local function done()
-    send(addr, "on_watches", results)
+    if gen == watch_gen then
+      send(addr, "on_watches", results)
+    end
   end
   local stopped = s and s.stopped_thread_id and s.current_frame
   for i, e in ipairs(watches) do
@@ -297,6 +304,9 @@ send_watches = function(addr)
   local left = #watches
   for i, e in ipairs(watches) do
     s:evaluate({ expression = e, context = "watch" }, function(err, resp)
+      if gen ~= watch_gen then
+        return
+      end
       local r = results[i]
       r.value = resp and resp.result or ""
       r.type = resp and resp.type or ""
