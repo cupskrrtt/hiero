@@ -14,6 +14,7 @@ use crossterm::execute;
 use futures_core::Stream;
 use hc_client::{AttachParams, AttachStream, Client, ErrorKind, Filter, StreamMsg, WatchMsg, Watcher, endpoint};
 use ratatui::backend::{Backend, ClearType, CrosstermBackend, WindowSize};
+use ratatui::buffer::CellDiffOption;
 use ratatui::layout::{Position, Rect, Size};
 use ratatui::style::Modifier;
 use std::cell::RefCell;
@@ -49,23 +50,64 @@ struct FrameBackend {
     inner: CrosstermBackend<FrameSink>,
     buf: Rc<RefCell<Vec<u8>>>,
     want_cursor: bool,
+    cols: u16,
 }
 
 impl FrameBackend {
     fn new() -> Self {
         let buf = Rc::new(RefCell::new(Vec::with_capacity(1 << 16)));
-        Self { inner: CrosstermBackend::new(FrameSink(buf.clone())), buf, want_cursor: false }
+        Self { inner: CrosstermBackend::new(FrameSink(buf.clone())), buf, want_cursor: false, cols: 0 }
     }
 }
 
 impl Backend for FrameBackend {
     type Error = std::io::Error;
 
-    fn draw<'a, I>(&mut self, content: I) -> std::io::Result<()>
+    fn draw<'a, I>(&mut self, mut content: I) -> std::io::Result<()>
     where
         I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
     {
-        self.inner.draw(content)
+        use unicode_width::UnicodeWidthStr as _;
+        let max_x = self.cols.saturating_sub(1);
+        let mut pending: Option<(u16, u16, &'a ratatui::buffer::Cell)> = None;
+        let mut done = false;
+        while !done {
+            // Split right after non-ASCII cells so the next cell gets an explicit
+            // MoveTo instead of drifting when Windows Terminal disagrees on glyph width.
+            let mut broke = false;
+            self.inner.draw(std::iter::from_fn(|| {
+                if broke {
+                    return None;
+                }
+                let Some((x, y, cell)) = pending.take().or_else(|| content.next()) else {
+                    done = true;
+                    return None;
+                };
+                let sym = cell.symbol();
+                let is_wide = match cell.diff_option {
+                    CellDiffOption::ForcedWidth(w) => w.get() > 1,
+                    CellDiffOption::Skip => false,
+                    _ => sym.width() > 1,
+                };
+                if is_wide && x < max_x {
+                    pending = Some((x, y, cell));
+                    broke = true;
+                    return None;
+                }
+                if !sym.is_ascii() {
+                    broke = true;
+                }
+                Some((x, y, cell))
+            }))?;
+            if let Some((x, y, cell)) = pending.take() {
+                // Blank the continuation column first so a wide glyph rendered narrow
+                // by Windows Terminal never exposes a stale cell underneath.
+                let mut blank = ratatui::buffer::Cell::EMPTY;
+                blank.bg = cell.bg;
+                self.inner.draw([(x + 1, y, &blank), (x, y, cell)].into_iter())?;
+            }
+        }
+        Ok(())
     }
 
     fn hide_cursor(&mut self) -> std::io::Result<()> {
@@ -289,7 +331,7 @@ async fn event_loop(
     // consoles after resizes, layout changes, or popup closes).
     let mut full_repaint = false;
     let mut last_rects: Vec<(String, Rect)> = Vec::new();
-    let mut last_overlay = false;
+    let mut last_overlay = OverlayState::default();
     let mut was_dragging = false;
     let mut last_open_ws: Option<String> = None;
     let mut git_in_flight = false;
@@ -353,21 +395,20 @@ async fn event_loop(
             }
         }
 
-        // Trigger a full terminal clear when panes move/switch, a border drag
-        // finishes, or a popup/drawer/overlay closes so stale cells on Windows consoles are wiped.
+        // Trigger a full repaint when panes move/switch, a border drag finishes,
+        // or any popup/drawer/sheet/bottom overlay closes, swaps, or shrinks.
         let rects = app.pane_rects();
         let dragging = app.is_dragging_border();
-        let overlay_open = app.dialog.is_some()
-            || app.armed
-            || (app.sidebar_rail && !app.sidebar_hidden && app.focus == crate::ws_app::Focus::Sidebar);
-        if !dragging && (rects != last_rects || was_dragging || (last_overlay && !overlay_open)) {
-            if !last_rects.is_empty() || was_dragging || (last_overlay && !overlay_open) {
+        let overlay = overlay_state(&app);
+        let overlay_changed = overlay_closed(last_overlay, overlay);
+        if !dragging && (rects != last_rects || was_dragging || overlay_changed) {
+            if !last_rects.is_empty() || was_dragging || overlay_changed {
                 full_repaint = true;
             }
             last_rects = rects;
         }
         was_dragging = dragging;
-        last_overlay = overlay_open;
+        last_overlay = overlay;
 
         // Hold off drawing while a visible pane is mid-frame in DEC mode 2026
         // (synchronized output), up to SYNC_TIMEOUT, so streaming LLM TUIs
@@ -692,6 +733,7 @@ fn dispatch_actions(
                     Some(name) => Theme::preset(&name).unwrap_or_else(|_| config::get().theme()),
                     None => config::get().theme(),
                 };
+                *full_repaint = true;
                 *dirty = true;
             }
             Action::ReadPreview { addr, lines } => match client {
@@ -809,6 +851,42 @@ fn handle_msg(
     }
 }
 
+/// Snapshot of active floating UI layers so closing, swapping, or shrinking any
+/// one triggers a full repaint even while another stays open.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+struct OverlayState {
+    drawer: bool,
+    bottom: bool,
+    prefix: bool,
+    dialog_kind: u8,
+    dialog_fields: usize,
+}
+
+fn overlay_state(app: &WsApp) -> OverlayState {
+    let (dialog_kind, dialog_fields) = match &app.dialog {
+        None => (0, 0),
+        Some(crate::ws_app::Dialog::Help(_)) => (1, 0),
+        Some(crate::ws_app::Dialog::Form(f)) => (2, f.fields.len()),
+        Some(crate::ws_app::Dialog::Confirm { .. }) => (3, 0),
+        Some(crate::ws_app::Dialog::Theme { .. }) => (4, 0),
+        Some(crate::ws_app::Dialog::Inbox(_)) => (5, 0),
+    };
+    OverlayState {
+        drawer: app.sidebar_rail && !app.sidebar_hidden && app.focus == crate::ws_app::Focus::Sidebar,
+        bottom: ws_ui::show_bottom(app),
+        prefix: app.armed && app.dialog.is_none(),
+        dialog_kind,
+        dialog_fields,
+    }
+}
+
+fn overlay_closed(prev: OverlayState, cur: OverlayState) -> bool {
+    (prev.drawer && !cur.drawer)
+        || (prev.bottom && !cur.bottom)
+        || (prev.prefix && !cur.prefix)
+        || (prev.dialog_kind != 0 && (cur.dialog_kind != prev.dialog_kind || cur.dialog_fields < prev.dialog_fields))
+}
+
 /// Build one frame into `term`'s byte buffer and flush it to `out` in one write:
 /// hide cursor before any cell moves, paint the diff, then move the cursor to
 /// its target and show it (if requested), all wrapped in DEC mode 2026.
@@ -821,6 +899,9 @@ where
     b.want_cursor = false;
     crossterm::queue!(&mut b.inner, BeginSynchronizedUpdate, Hide)?;
     let res = (|| -> Result<()> {
+        term.autoresize()?;
+        let cols = term.current_buffer_mut().area.width;
+        term.backend_mut().cols = cols;
         if *full_repaint {
             invalidate_screen(term);
             *full_repaint = false;
@@ -948,11 +1029,54 @@ async fn open_pane(c: Client, path: PathBuf, plan: Plan, attempt: u64, size: (u1
 
 #[cfg(test)]
 mod tests {
-    use super::{FrameBackend, invalidate_screen, render_frame_to};
+    use super::{FrameBackend, OverlayState, invalidate_screen, overlay_closed, render_frame_to};
     use ratatui::backend::{Backend, TestBackend};
     use ratatui::buffer::Cell;
     use ratatui::layout::Rect;
     use ratatui::{Terminal, TerminalOptions, Viewport};
+
+    #[test]
+    fn frame_blanks_wide_continuation_and_repositions_after_non_ascii() {
+        let mut term = Terminal::with_options(
+            FrameBackend::new(),
+            TerminalOptions { viewport: Viewport::Fixed(Rect::new(0, 0, 10, 1)) },
+        )
+        .unwrap();
+        let mut full = false;
+        let mut bytes = Vec::new();
+        render_frame_to(&mut term, &mut full, &mut bytes, |f| {
+            // Wide char '漢' at cols 0..1, narrow non-ASCII '◐' at col 2, ASCII 'a' at col 3.
+            f.render_widget("漢◐a", Rect::new(0, 0, 4, 1));
+        })
+        .unwrap();
+        let out = String::from_utf8(bytes).unwrap();
+        // Col 1 (1-based 2) must be blanked before printing '漢' at col 0 (1-based 1).
+        let blank_col1 = out.find("\x1b[1;2H").expect("pre-blank continuation col 1");
+        let wide_col0 = out.find("\x1b[1;1H").expect("move back to col 0 for wide char");
+        let wide_glyph = out.find("漢").expect("wide glyph");
+        // After narrow non-ASCII '◐' at col 2, col 3 ('a') must get an explicit MoveTo(3, 0).
+        let dot = out.find("◐").expect("non-ascii glyph");
+        let move_after_dot = out[dot..].find("\x1b[1;4H").expect("explicit MoveTo after non-ascii");
+        let a_after_move = out[dot + move_after_dot..].find('a').expect("ascii cell after MoveTo");
+        assert!(blank_col1 < wide_col0 && wide_col0 < wide_glyph && wide_glyph < dot && a_after_move > 0, "{out:?}");
+    }
+
+    #[test]
+    fn overlay_closed_detects_swaps_nested_closes_and_shrinking_forms() {
+        let base = OverlayState::default();
+        let prefix = OverlayState { bottom: true, prefix: true, ..base };
+        let dialog = OverlayState { dialog_kind: 2, dialog_fields: 4, ..base };
+        let shrunk = OverlayState { dialog_kind: 2, dialog_fields: 3, ..base };
+        let drawer = OverlayState { drawer: true, bottom: true, ..base };
+        let drawer_dialog = OverlayState { drawer: true, bottom: true, dialog_kind: 3, ..base };
+        let bottom_only = OverlayState { bottom: true, ..base };
+
+        assert!(!overlay_closed(base, prefix));
+        assert!(overlay_closed(prefix, dialog), "prefix sheet -> dialog");
+        assert!(overlay_closed(drawer_dialog, drawer), "closing dialog over rail drawer");
+        assert!(overlay_closed(dialog, shrunk), "form shrinking in place");
+        assert!(overlay_closed(bottom_only, base), "bottom overlay bar closing");
+    }
 
     #[test]
     fn frame_hides_cursor_during_paint_and_moves_before_showing() {

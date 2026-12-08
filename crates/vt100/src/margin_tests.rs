@@ -473,3 +473,18 @@ fn cht_and_cbt_move_by_tab_stops() {
     assert_eq!(p.screen().cell(0, 16).unwrap().contents(), "X");
     assert_eq!(p.screen().cell(0, 8).unwrap().contents(), "Y");
 }
+
+#[test]
+fn decstbm_homes_cursor_honoring_origin_mode_and_clears_pending_wrap() {
+    // With origin mode off, DECSTBM homes to (0, 0), not (scroll_top, 0).
+    let mut p = term(5, 5);
+    p.process(b"12345\x1b[2;4rX");
+    assert_eq!(p.screen().cursor_position(), (0, 1));
+    assert_eq!(rows(&p)[0], "X2345");
+
+    // With origin mode on, DECSTBM homes to (scroll_top, left).
+    let mut p2 = term(5, 10);
+    p2.process(b"\x1b[?69h\x1b[3;6s\x1b[?6h\x1b[2;4rY");
+    assert_eq!(p2.screen().cursor_position(), (1, 3));
+    assert_eq!(rows(&p2)[1], "  Y");
+}

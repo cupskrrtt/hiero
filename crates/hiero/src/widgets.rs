@@ -343,7 +343,7 @@ pub fn draw_vt(f: &mut Frame, parser: &vt100::Parser, inner: Rect, show_cursor: 
                 if cell.is_wide() && c + 1 >= draw_cols {
                     out.set_symbol(" ");
                 } else if widened_narrow(cell) {
-                    let narrow: String = text.chars().filter(|&ch| ch != '\u{FE0F}').collect();
+                    let narrow: String = text.chars().filter(|&ch| !matches!(ch, '\u{FE0F}' | '\u{20E3}')).collect();
                     out.set_symbol(if narrow.is_empty() { " " } else { &narrow });
                     out.set_diff_option(CellDiffOption::ForcedWidth(NonZeroU16::new(1).unwrap()));
                 } else {
@@ -498,6 +498,7 @@ mod tests {
         parser.process("\r1\u{FE0F}\u{20E3}XY".as_bytes());
         term.draw(|f| draw_vt(f, &parser, area, false)).unwrap();
         let buf = term.backend().buffer();
+        assert_eq!(buf[(0, 0)].symbol(), "1", "keycap combining mark must be stripped");
         assert_eq!(buf[(1, 0)].symbol(), " ", "col 1 must not retain stale 'b'");
         assert_eq!(buf[(2, 0)].symbol(), "X");
         assert_eq!(buf[(3, 0)].symbol(), "Y");

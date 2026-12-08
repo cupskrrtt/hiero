@@ -374,3 +374,46 @@ fn renders_git_status_and_worktree_delete_and_attention_pill_hit() {
     let screen = render_lines(&app, &theme).join("\n");
     assert!(screen.contains("[w] delete + remove worktree"), "{screen}");
 }
+
+#[test]
+fn non_dimmed_overlay_cutting_wide_char_restores_cleanly_on_close() {
+    use crate::widgets::PaneView;
+
+    let mut app = sample_app();
+    app.sidebar_rail = true;
+    app.focus = Focus::Workspace;
+    app.set_screen(Rect::new(0, 0, 100, 30));
+    // Rail width is 4, pane starts at x=4, inner starts at x=5.
+    // Theme picker is non-dimmed (`dim: false`) and centered: w=38, x=(100-38)/2 = 31.
+    // Put wide chars across row 0 of the pane so one straddles x=30..31 (left edge)
+    // and another straddles x=68..69 (right edge): col 25 is x=30, col 63 is x=68.
+    let mut view = PaneView::new("t1".into(), 94, 27, 0);
+    let mut line = String::new();
+    for _ in 0..46 {
+        line.push('漢');
+    }
+    // Shift by 1 space so '漢' sits at even x (30..31 and 68..69).
+    view.parser.process(format!("\x1b[12;1H {line}").as_bytes());
+    let mut slot = crate::ws_app::Slot::default();
+    slot.view = Some(view);
+    app.slots.insert("pn1".into(), slot);
+
+    let theme = Theme::default();
+    let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    // Frame 1: pane with wide chars at (30..31, 13) and (68..69, 13).
+    term.draw(|f| draw(f, &app, &theme)).unwrap();
+    assert_eq!(term.backend().buffer()[(30, 13)].symbol(), "漢");
+    assert_eq!(term.backend().buffer()[(68, 13)].symbol(), "漢");
+    // Frame 2: non-dimmed theme picker opens at x=31..69, cutting (30..31) at its
+    // left edge and (68..69) at its right edge.
+    app.dialog = Some(Dialog::Theme { index: 0, previous: None });
+    term.draw(|f| draw(f, &app, &theme)).unwrap();
+    assert_eq!(term.backend().buffer()[(30, 13)].symbol(), " ", "left-edge cut wide char must be blanked while overlay is open");
+    assert_eq!(term.backend().buffer()[(69, 13)].symbol(), " ", "right-edge orphaned continuation must be blanked");
+    // Frame 3: theme picker closes; normal diff (no invalidate_screen) must re-emit
+    // both cut wide chars because their lead cells changed while the overlay was open.
+    app.dialog = None;
+    term.draw(|f| draw(f, &app, &theme)).unwrap();
+    assert_eq!(term.backend().buffer()[(30, 13)].symbol(), "漢", "left-edge wide char must be re-emitted on close");
+    assert_eq!(term.backend().buffer()[(68, 13)].symbol(), "漢", "right-edge wide char must be re-emitted on close");
+}

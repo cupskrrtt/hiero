@@ -17,6 +17,7 @@ use crate::workspace::WsStatus;
 use crate::ws_app::{Dialog, Focus, WsApp};
 use hc_client::AgentState;
 use ratatui::Frame;
+use ratatui::buffer::CellDiffOption;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
@@ -255,8 +256,33 @@ pub(super) fn progress_bar(pct: u8) -> &'static str {
 }
 
 /// Whether the contextual overlay bottom bar should be shown right now.
-fn show_bottom(app: &WsApp) -> bool {
+pub fn show_bottom(app: &WsApp) -> bool {
     app.armed || app.copy.is_some() || app.focus == Focus::Sidebar || app.current_flash().is_some()
+}
+
+/// Clear an overlay rectangle and blank any wide-char halves cut by its left or
+/// right edges so closing a non-dimmed overlay never leaves stale border cells.
+fn clear_overlay(f: &mut Frame, r: Rect) {
+    let area = f.area();
+    let buf = f.buffer_mut();
+    for y in r.y..r.y.saturating_add(r.height).min(area.y + area.height) {
+        if r.x > area.x
+            && buf.cell((r.x, y)).is_some_and(|c| c.diff_option == CellDiffOption::Skip)
+            && let Some(prev) = buf.cell_mut((r.x - 1, y))
+        {
+            let bg = prev.bg;
+            prev.reset();
+            prev.set_bg(bg);
+        }
+        let right = r.x.saturating_add(r.width);
+        if right < area.x + area.width
+            && let Some(next) = buf.cell_mut((right, y))
+            && next.diff_option == CellDiffOption::Skip
+        {
+            next.reset();
+        }
+    }
+    f.render_widget(Clear, r);
 }
 
 pub fn draw(f: &mut Frame, app: &WsApp, theme: &Theme) {
@@ -280,13 +306,13 @@ pub fn draw(f: &mut Frame, app: &WsApp, theme: &Theme) {
             sidebar::draw_rail(f, app, sb_rect, theme);
         } else {
             if app.sidebar_rail {
-                f.render_widget(Clear, sb_rect);
+                clear_overlay(f, sb_rect);
             }
             sidebar::draw_sidebar(f, app, sb_rect, theme);
         }
     }
     if show_bottom(app) && a.bottom.height > 0 {
-        f.render_widget(Clear, a.bottom);
+        clear_overlay(f, a.bottom);
         draw_bottom(f, app, a.bottom, theme);
     }
     if app.armed && app.dialog.is_none() {
@@ -379,7 +405,7 @@ pub(super) fn popup_frame(
         dim_backdrop(f, area);
     }
     let r = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
-    f.render_widget(Clear, r);
+    clear_overlay(f, r);
     let mut block = Block::new()
         .borders(Borders::ALL)
         .border_type(theme.border_popup)
@@ -544,7 +570,7 @@ fn draw_prefix_sheet(f: &mut Frame, area: Rect, prefix: &str, theme: &Theme) {
     let x = area.x + (area.width - w) / 2;
     let y = area.y + area.height.saturating_sub(h + 1);
     let r = Rect::new(x, y, w, h);
-    f.render_widget(Clear, r);
+    clear_overlay(f, r);
 
     let block = Block::new()
         .borders(Borders::ALL)
