@@ -23,6 +23,7 @@ fn sample_app() -> WsApp {
                 folder: "/tmp".into(),
                 active_tab: 0,
                 worktree: None,
+                workflow: None,
                 extra: Default::default(),
                 tabs: vec![
                     Tab {
@@ -416,4 +417,42 @@ fn non_dimmed_overlay_cutting_wide_char_restores_cleanly_on_close() {
     term.draw(|f| draw(f, &app, &theme)).unwrap();
     assert_eq!(term.backend().buffer()[(30, 13)].symbol(), "漢", "left-edge wide char must be re-emitted on close");
     assert_eq!(term.backend().buffer()[(68, 13)].symbol(), "漢", "right-edge wide char must be re-emitted on close");
+}
+
+#[test]
+fn workflow_modal_renders_stages_and_approval_banner() {
+    let mut app = sample_app();
+    app.workflows.runs.insert("w1".into(), crate::workflow::WorkflowRun {
+        id: "r1".into(),
+        workspace: "w1".into(),
+        tab: "t1".into(),
+        task: "build parser".into(),
+        run_dir: "/tmp/r1".into(),
+        stages: crate::workflow::WorkflowSpec::default_spec().stages,
+        stage: 1,
+        pane: None,
+        terminal: None,
+        agent_pane: None,
+        agent_terminal: None,
+        agent_command: None,
+        verify_pane: None,
+        start_turn: 0,
+        retries: 0,
+        attempt: 0,
+        last_error: String::new(),
+        status: crate::workflow::RunStatus::WaitingApproval,
+        driver: "d1".into(),
+        note: String::new(),
+    });
+    let theme = Theme::default();
+    let bar = render_lines(&app, &theme)[0].clone();
+    assert!(bar.contains("flow approve (2/3)"), "{bar}");
+    app.dialog = Some(Dialog::Workflow(crate::ws_app::WorkflowModal { workspace: "w1".into(), cursor: 0 }));
+    let screen = render_lines(&app, &theme).join("\n");
+    assert!(screen.contains("workflow · frontend (default)"), "{screen}");
+    assert!(screen.contains("APPROVE"), "{screen}");
+    assert!(screen.contains("plan"), "{screen}");
+    assert!(screen.contains("[gate]"), "{screen}");
+    assert!(screen.contains("verify"), "{screen}");
+    assert!(screen.contains("[fail→code ×2]"), "{screen}");
 }

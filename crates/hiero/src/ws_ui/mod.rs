@@ -5,6 +5,7 @@ mod dialogs;
 mod inbox;
 mod pane;
 mod sidebar;
+mod workflow;
 #[cfg(test)]
 mod tests;
 
@@ -107,6 +108,23 @@ fn tab_right_spans(app: &WsApp, active: &crate::workspace::Tab, theme: &Theme) -
             Style::new().fg(theme.warning).bg(theme.bar_bg).bold(),
         ));
     }
+    if let Some(ws_id) = app.open.as_deref()
+        && let Some(run) = app.workspace_run(ws_id)
+        && run.status.is_active()
+    {
+        let (label, style) = match run.status {
+            crate::workflow::RunStatus::WaitingApproval => (
+                format!(" ◐ flow approve ({}/{}) ", run.stage + 1, run.stages.len().max(1)),
+                Style::new().bg(theme.surface).fg(theme.warning).bold(),
+            ),
+            _ => (
+                format!(" ▶ flow {}/{} ", run.stage + 1, run.stages.len().max(1)),
+                Style::new().bg(theme.surface).fg(theme.accent).bold(),
+            ),
+        };
+        right.push(Span::styled(label, style));
+        right.push(Span::styled(" ", theme.bar_style()));
+    }
     if let Some((p, w, extra)) = app.attention_summary() {
         let more = if extra > 0 { format!(" +{extra}") } else { String::new() };
         right.push(Span::styled(
@@ -148,9 +166,24 @@ pub fn attention_pill_span(app: &WsApp) -> Option<(u16, u16)> {
     }
     let (working, _, _) = app.status_counts();
     let spin_w = if working > 0 { Span::raw(format!(" ⠋ {working} ")).width() as u16 } else { 0 };
+    let flow_w = app
+        .open
+        .as_deref()
+        .and_then(|id| app.workspace_run(id))
+        .filter(|r| r.status.is_active())
+        .map(|r| {
+            let label = match r.status {
+                crate::workflow::RunStatus::WaitingApproval => {
+                    format!(" ◐ flow approve ({}/{}) ", r.stage + 1, r.stages.len().max(1))
+                }
+                _ => format!(" ▶ flow {}/{} ", r.stage + 1, r.stages.len().max(1)),
+            };
+            Span::raw(label).width() as u16 + 1
+        })
+        .unwrap_or(0);
     let more = if extra > 0 { format!(" +{extra}") } else { String::new() };
     let pill_w = Span::raw(format!(" ◐ {p} › {w}{more} ")).width() as u16;
-    Some((bar_w - rw + spin_w, pill_w))
+    Some((bar_w - rw + spin_w + flow_w, pill_w))
 }
 
 /// Which slice `start..end` of tabs fits in the tab strip, keeping the active tab visible.
@@ -324,6 +357,7 @@ pub fn draw(f: &mut Frame, app: &WsApp, theme: &Theme) {
         Some(Dialog::Confirm { kind, message }) => dialogs::draw_confirm(f, f.area(), kind, message, theme),
         Some(Dialog::Theme { index, .. }) => dialogs::draw_theme_picker(f, f.area(), *index, theme),
         Some(Dialog::Inbox(inbox)) => inbox::draw_inbox(f, app, inbox, f.area(), theme),
+        Some(Dialog::Workflow(modal)) => workflow::draw_workflow(f, app, modal, f.area(), theme),
         None => {}
     }
 }
@@ -611,7 +645,7 @@ fn draw_prefix_sheet(f: &mut Frame, area: Rect, prefix: &str, theme: &Theme) {
         ("Panes", &[("v/s", "split (V/S)"), ("hjkl", "move"), ("HJKL", "resize"), ("z", "zoom"), ("c", "copy"), ("R/x", "rename/close")]),
         ("Tabs", &[("t/T", "new tab"), ("1-9", "go to tab"), ("[ ]", "prev/next"), ("r", "rename"), ("X", "close tab")]),
         ("Workspace", &[("w", "sidebar"), ("m", "rail/pin"), ("b", "hide/show"), ("</>", "width"), ("n/N", "new ws/proj"), ("a/i", "alert/inbox")]),
-        ("App", &[("e", "project env"), ("C", "theme"), ("?", "all keys"), ("^l", "redraw"), ("q", "quit")]),
+        ("App", &[("e", "project env"), ("f", "workflow"), ("C", "theme"), ("?", "all keys"), ("^l", "redraw"), ("q", "quit")]),
     ];
 
     for (col_rect, (hdr, items)) in cols.iter().zip(groups) {

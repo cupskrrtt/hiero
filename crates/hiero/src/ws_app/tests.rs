@@ -2839,3 +2839,96 @@ fn worktree_form_toggles_autofills_and_delete_emits_worktree_action() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn workflow_modal_customizes_and_runs_per_workspace() {
+    let mut doc = WsDoc::default();
+    apply(&mut doc, &WsOp::AddProject { id: "p1".into(), name: "proj".into(), root: "/tmp".into() }).unwrap();
+    apply(&mut doc, &WsOp::AddWorkspace {
+        project: "p1".into(),
+        id: "w1".into(),
+        name: "api".into(),
+        folder: "/tmp".into(),
+        tab_id: "t1".into(),
+        pane_id: "n1".into(),
+    })
+    .unwrap();
+    let mut a = WsApp::new(Prefix::Ctrl('b'), Some("w1".into()));
+    a.on_doc(doc.clone());
+    a.actions.clear();
+
+    // Open via prefix `f`.
+    a.on_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+    a.on_key(key('f'));
+    assert!(matches!(a.dialog, Some(Dialog::Workflow(ref m)) if m.workspace == "w1" && m.cursor == 0));
+
+    // Edit stage 0 (`plan`): toggle approve off (field 3) and save with Ctrl+S.
+    a.on_key(key('e'));
+    let Some(Dialog::Form(f)) = &a.dialog else { panic!("stage form") };
+    assert_eq!(f.fields[0].input.value(), "plan");
+    assert_eq!(f.fields[3].toggle, Some(true));
+    for _ in 0..3 {
+        a.on_key(code(KeyCode::Tab));
+    }
+    a.on_key(key(' '));
+    a.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    assert!(matches!(a.dialog, Some(Dialog::Workflow(_))));
+    let ops = only_update(&mut a);
+    let [WsOp::SetWorkflow { id, workflow: Some(spec) }] = &ops[..] else { panic!("{ops:?}") };
+    assert_eq!(id, "w1");
+    assert!(!spec.stages[0].approve);
+    apply(&mut doc, &ops[0]).unwrap();
+    a.on_doc(doc.clone());
+
+    // Reorder stage 0 down with `J`.
+    a.actions.clear();
+    a.on_key(key('J'));
+    let ops = only_update(&mut a);
+    let [WsOp::SetWorkflow { workflow: Some(spec), .. }] = &ops[..] else { panic!("{ops:?}") };
+    assert_eq!(spec.stages[0].name, "code");
+    assert_eq!(spec.stages[1].name, "plan");
+
+    // Reset to default with `R`.
+    a.actions.clear();
+    a.on_key(key('R'));
+    assert_eq!(only_update(&mut a), [WsOp::SetWorkflow { id: "w1".into(), workflow: None }]);
+
+    // Run workflow with `r`.
+    a.actions.clear();
+    a.on_key(key('r'));
+    for ch in "add tests".chars() {
+        a.on_key(key(ch));
+    }
+    a.on_key(code(KeyCode::Enter));
+    assert!(a.actions.iter().any(|x| matches!(x, Action::WorkflowStart { workspace, task, .. } if workspace == "w1" && task == "add tests")));
+
+    // WaitingApproval gate can be approved with `y`.
+    let mut wf = crate::workflow::WorkflowDoc::default();
+    wf.runs.insert("w1".into(), crate::workflow::WorkflowRun {
+        id: "r1".into(),
+        workspace: "w1".into(),
+        tab: "t1".into(),
+        task: "add tests".into(),
+        run_dir: "/tmp/.hiero/runs/r1".into(),
+        stages: crate::workflow::WorkflowSpec::default_spec().stages,
+        stage: 1,
+        pane: None,
+        terminal: None,
+        agent_pane: None,
+        agent_terminal: None,
+        agent_command: None,
+        verify_pane: None,
+        start_turn: 0,
+        retries: 0,
+        attempt: 0,
+        last_error: String::new(),
+        status: crate::workflow::RunStatus::WaitingApproval,
+        driver: a.driver_id.clone(),
+        note: "plan done".into(),
+    });
+    a.on_workflow_done("w1", Ok(wf));
+    a.actions.clear();
+    a.open_workflow();
+    a.on_key(key('y'));
+    assert!(a.actions.iter().any(|x| matches!(x, Action::WorkflowAdvance { workspace, stage: 1, retry: false, .. } if workspace == "w1")));
+}

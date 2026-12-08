@@ -267,10 +267,29 @@ impl WsApp {
             Some(Dialog::Form(f)) => {
                 let mut edited: Option<usize> = None;
                 match k.code {
-                    KeyCode::Esc => self.dialog = None,
+                    KeyCode::Esc => {
+                        let back = match &f.kind {
+                            FormKind::WorkflowStage { workspace, index } => Some(WorkflowModal {
+                                workspace: workspace.clone(),
+                                cursor: index.unwrap_or(0),
+                            }),
+                            FormKind::WorkflowTask { workspace } => Some(WorkflowModal {
+                                workspace: workspace.clone(),
+                                cursor: 0,
+                            }),
+                            _ => None,
+                        };
+                        self.dialog = back.map(Dialog::Workflow);
+                        return;
+                    }
                     // The way to save a form whose Enter adds a line.
                     KeyCode::Char('s') if k.modifiers.contains(KeyModifiers::CONTROL) => self.submit_form(),
                     KeyCode::Char(' ') if f.fields[f.focus].toggle.is_some() => {
+                        if !matches!(f.kind, FormKind::AddWorkspace { .. })
+                            && let Some(on) = f.fields[f.focus].toggle.as_mut()
+                        {
+                            *on = !*on;
+                        }
                         edited = Some(f.focus);
                         f.error = None;
                     }
@@ -338,6 +357,7 @@ impl WsApp {
                 }
             }
             Some(Dialog::Inbox(_)) => self.inbox_key(k),
+            Some(Dialog::Workflow(_)) => self.workflow_key(k),
             None => {}
         }
     }
@@ -464,6 +484,7 @@ impl WsApp {
     /// the dialog instead of after it closed.
     pub(super) fn submit_form(&mut self) {
         let Some(Dialog::Form(form)) = self.dialog.take() else { return };
+        let Some(form) = self.submit_workflow_form(form) else { return };
         if let FormKind::AddWorkspace { project, git_root: Some(repo), worktree: true, .. } = &form.kind {
             let name = form.fields[0].input.value().trim().to_string();
             let raw_folder = form.fields[2].input.value().trim().to_string();
@@ -581,7 +602,9 @@ impl WsApp {
                 let cmd = (!name.is_empty()).then_some(name);
                 (self.split_ops(pane, *dir, cmd), None, None)
             }
-            FormKind::Env { .. } => unreachable!("handled above"),
+            FormKind::Env { .. } | FormKind::WorkflowStage { .. } | FormKind::WorkflowTask { .. } => {
+                unreachable!("handled above")
+            }
         })
     }
 }

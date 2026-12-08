@@ -61,7 +61,10 @@ pub(super) fn draw_confirm(f: &mut Frame, area: Rect, kind: &ConfirmKind, messag
 
 pub(super) fn draw_form(f: &mut Frame, form: &Form, area: Rect, theme: &Theme) {
     let multiline = form.fields.iter().any(|f| f.input.multiline);
-    let height = |fl: &crate::ws_app::Field| if fl.input.multiline { 10u16.min(area.height.saturating_sub(9)).max(3) } else { 1 };
+    let multi_rows: u16 = if form.fields.len() > 1 { 5 } else { 10 };
+    let height = |fl: &crate::ws_app::Field| {
+        if fl.input.multiline { multi_rows.min(area.height.saturating_sub(9)).max(3) } else { 1 }
+    };
     let has_err = form.error.is_some();
     // Each field + spacer + optional error row + 2 borders.
     let body_h: u16 = form.fields.iter().map(|fl| height(fl) + 1).sum::<u16>() + u16::from(has_err);
@@ -69,8 +72,13 @@ pub(super) fn draw_form(f: &mut Frame, form: &Form, area: Rect, theme: &Theme) {
     let h = (body_h + 2).min(area.height.saturating_sub(2).max(area.height.min(3)));
     let focus_is_dir = form.fields.get(form.focus).is_some_and(|fl| fl.is_dir);
     let focus_is_toggle = form.fields.get(form.focus).is_some_and(|fl| fl.toggle.is_some());
-    let hint = if multiline {
+    let is_env = matches!(form.kind, crate::ws_app::FormKind::Env { .. });
+    let hint = if is_env {
         " KEY=VALUE · ^s save · esc cancel "
+    } else if multiline && focus_is_toggle {
+        " space toggle · tab next · ^s save · esc cancel "
+    } else if multiline {
+        " tab next · ^s save · esc cancel "
     } else if focus_is_toggle {
         " space toggle · tab next · enter ok · esc cancel "
     } else if focus_is_dir {
@@ -208,6 +216,7 @@ fn help_lines_themed(prefix: &str, theme: &Theme) -> Vec<Line<'static>> {
         row("n / N", "new workspace in this project / new project"),
         row("a", "jump to the next workspace needing attention"),
         row("i", "open the global Agent Inbox (preview, approve, quick-reply)"),
+        row("f", "open/customize this workspace's agent workflow"),
         row("C", "preview and switch theme preset live"),
         row("?", "this help            q  quit Hiero (terminals keep running)"),
         row("ctrl+l", "clear and redraw the screen (resyncs live panes)"),
@@ -229,6 +238,7 @@ fn help_lines_themed(prefix: &str, theme: &Theme) -> Vec<Line<'static>> {
         row("j k, ↑ ↓", "move                 enter  open workspace / fold project"),
         row("a / A", "add workspace / add project"),
         row("i", "open the global Agent Inbox"),
+        row("f", "open/customize workspace workflow"),
         row("r / D", "rename / delete (asks about its terminals)"),
         row("e", "edit the project's env vars (ctrl+s saves)"),
         row("J / K", "move down / up       z  fold project"),

@@ -7,6 +7,7 @@ mod notify;
 mod paths;
 mod theme;
 mod widgets;
+mod workflow;
 mod workspace;
 mod ws_app;
 mod ws_tui;

@@ -30,6 +30,8 @@ pub enum WsOp {
     MoveWorkspace { id: String, dir: Move },
     /// Attach or clear git worktree metadata on a workspace.
     SetWorktree { id: String, worktree: Option<Worktree> },
+    /// Set or reset (`None`) a workspace's custom workflow definition.
+    SetWorkflow { id: String, workflow: Option<crate::workflow::WorkflowSpec> },
     /// A new tab with one shell pane; it becomes the active tab.
     AddTab { workspace: String, id: String, name: String, pane_id: String },
     /// Refused for the last tab: a workspace always has one.
@@ -212,6 +214,7 @@ pub fn apply(doc: &mut WsDoc, op: &WsOp) -> Result<(), String> {
                 tabs: vec![new_tab(tab_id, "shell", pane_id)],
                 active_tab: 0,
                 worktree: None,
+                workflow: None,
                 extra: Default::default(),
             });
         }
@@ -235,6 +238,13 @@ pub fn apply(doc: &mut WsDoc, op: &WsOp) -> Result<(), String> {
         WsOp::SetWorktree { id, worktree } => {
             let (pi, wi) = ws_ix(doc, id)?;
             doc.projects[pi].workspaces[wi].worktree = worktree.clone();
+        }
+        WsOp::SetWorkflow { id, workflow } => {
+            if let Some(spec) = workflow {
+                spec.validate()?;
+            }
+            let (pi, wi) = ws_ix(doc, id)?;
+            doc.projects[pi].workspaces[wi].workflow = workflow.clone();
         }
         WsOp::AddTab { workspace, id, name, pane_id } => {
             let (pi, wi) = ws_ix(doc, workspace)?;

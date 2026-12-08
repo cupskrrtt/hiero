@@ -1,8 +1,9 @@
 //! The workspace screen's event loop: keys, core events, the attached panes.
 
 use crate::theme::Theme;
-use crate::workspace::{self, WsDoc, WsOp};
-use crate::ws_app::{Action, Out, Plan, WsApp};
+use crate::workflow::{self, RunStatus, WorkflowDoc, WorkflowRun, WorkflowSpec};
+use crate::workspace::{self, Dir, WsDoc, WsOp, new_id};
+use crate::ws_app::{Action, ENV_PANE, ENV_WS, LABEL_PANE, LABEL_PROJECT, LABEL_WS, Out, Plan, WsApp};
 use crate::{config, keys, notify, ws_ui};
 use anyhow::Result;
 use crossterm::cursor::{Hide, MoveTo, Show};
@@ -177,6 +178,8 @@ enum Msg {
     Preview { addr: String, result: Result<String, String> },
     AgentAction { addr: String, what: &'static str, result: Result<(), String> },
     GitStatus(HashMap<String, crate::git::GitInfo>),
+    Workflows(Result<WorkflowDoc, String>),
+    WorkflowDone { workspace: String, result: Result<WorkflowDoc, String> },
     Flash { msg: String, error: bool },
 }
 
@@ -762,6 +765,86 @@ fn dispatch_actions(
                     c.interrupt(&a).await.map(|_| ())
                 });
             }
+            Action::LoadWorkflows => {
+                if let Some(c) = client {
+                    let (c, tx) = (c.clone(), tx.clone());
+                    tokio::spawn(async move {
+                        let _ = tx.send(Msg::Workflows(workflow::load(&c).await));
+                    });
+                }
+            }
+            Action::WorkflowStart { workspace, task, spec, reuse_pane } => match client {
+                Some(c) => {
+                    let (c, tx, driver) = (c.clone(), tx.clone(), app.driver_id.clone());
+                    tokio::spawn(async move {
+                        let result =
+                            workflow_start(c, driver, workspace.clone(), task, spec, reuse_pane, tx.clone()).await;
+                        let _ = tx.send(Msg::WorkflowDone { workspace, result });
+                    });
+                }
+                None => {
+                    notify::alert_all(app.on_workflow_done(&workspace, Err(NOT_CONNECTED.into())));
+                }
+            },
+            Action::WorkflowAdvance { workspace, stage, retry, failed_terminal } => match client {
+                Some(c) => {
+                    let (c, tx, driver) = (c.clone(), tx.clone(), app.driver_id.clone());
+                    tokio::spawn(async move {
+                        let result =
+                            workflow_advance(c, driver, workspace.clone(), stage, retry, failed_terminal, tx.clone()).await;
+                        let _ = tx.send(Msg::WorkflowDone { workspace, result });
+                    });
+                }
+                None => {
+                    notify::alert_all(app.on_workflow_done(&workspace, Err(NOT_CONNECTED.into())));
+                }
+            },
+            Action::WorkflowSetStatus { workspace, status, note, next_stage } => match client {
+                Some(c) => {
+                    let (c, tx) = (c.clone(), tx.clone());
+                    tokio::spawn(async move {
+                        let ws = workspace.clone();
+                        let result = workflow::update(&c, |doc| {
+                            if let Some(run) = doc.runs.get_mut(&ws) {
+                                run.status = status;
+                                run.note = note.clone();
+                                if let Some(next) = next_stage {
+                                    run.stage = next;
+                                    run.pane = None;
+                                    run.terminal = None;
+                                }
+                            }
+                        })
+                        .await;
+                        let _ = tx.send(Msg::WorkflowDone { workspace, result });
+                    });
+                }
+                None => {
+                    notify::alert_all(app.on_workflow_done(&workspace, Err(NOT_CONNECTED.into())));
+                }
+            },
+            Action::WorkflowStop { workspace, terminal } => match client {
+                Some(c) => {
+                    let (c, tx) = (c.clone(), tx.clone());
+                    tokio::spawn(async move {
+                        if let Some(addr) = terminal {
+                            kill_and_remove(&c, &addr).await;
+                        }
+                        let ws = workspace.clone();
+                        let result = workflow::update(&c, |doc| {
+                            if let Some(run) = doc.runs.get_mut(&ws) {
+                                run.status = RunStatus::Stopped;
+                                run.note = "stopped by user".into();
+                            }
+                        })
+                        .await;
+                        let _ = tx.send(Msg::WorkflowDone { workspace, result });
+                    });
+                }
+                None => {
+                    notify::alert_all(app.on_workflow_done(&workspace, Err(NOT_CONNECTED.into())));
+                }
+            },
         }
     }
 }
@@ -803,9 +886,10 @@ fn handle_msg(
     match msg {
         Msg::Connected(Ok((c, _name))) => {
             *connecting = false;
-            let (c2, tx) = (c.clone(), tx.clone());
+            let (c2, tx2) = (c.clone(), tx.clone());
             tokio::spawn(async move {
-                let _ = tx.send(Msg::Doc(workspace::load(&c2).await));
+                let _ = tx2.send(Msg::Doc(workspace::load(&c2).await));
+                let _ = tx2.send(Msg::Workflows(workflow::load(&c2).await));
             });
             *client = Some(c);
             app.on_connected();
@@ -841,6 +925,9 @@ fn handle_msg(
         Msg::Preview { addr, result } => app.on_preview(&addr, result),
         Msg::AgentAction { addr, what, result } => app.on_agent_action(&addr, what, result),
         Msg::GitStatus(map) => app.git_info = map,
+        Msg::Workflows(Ok(doc)) => notify::alert_all(app.on_workflows(doc)),
+        Msg::Workflows(Err(e)) => tracing::debug!("load workflows: {e}"),
+        Msg::WorkflowDone { workspace, result } => notify::alert_all(app.on_workflow_done(&workspace, result)),
         Msg::Flash { msg, error } => {
             if error {
                 app.flash_error(&msg);
@@ -870,6 +957,7 @@ fn overlay_state(app: &WsApp) -> OverlayState {
         Some(crate::ws_app::Dialog::Confirm { .. }) => (3, 0),
         Some(crate::ws_app::Dialog::Theme { .. }) => (4, 0),
         Some(crate::ws_app::Dialog::Inbox(_)) => (5, 0),
+        Some(crate::ws_app::Dialog::Workflow(_)) => (6, 0),
     };
     OverlayState {
         drawer: app.sidebar_rail && !app.sidebar_hidden && app.focus == crate::ws_app::Focus::Sidebar,
@@ -1025,6 +1113,232 @@ async fn open_pane(c: Client, path: PathBuf, plan: Plan, attempt: u64, size: (u1
     params.history = config::get().workspace.scrollback;
     let result = AttachStream::open_at(&path, &params).await.map(Box::new).map_err(|e| e.to_string());
     let _ = tx.send(Msg::Opened { pane: pane.clone(), attempt, addr, cols: size.0, rows: size.1, result });
+}
+
+/// Start a new workflow run in `workspace` and launch stage 0 (reusing the focused pane if stage 0 has no command).
+async fn workflow_start(
+    c: Client,
+    driver: String,
+    workspace: String,
+    task: String,
+    spec: WorkflowSpec,
+    reuse_pane: Option<(String, String, String)>,
+    tx: mpsc::UnboundedSender<Msg>,
+) -> Result<WorkflowDoc, String> {
+    spec.validate()?;
+    let ws_doc = workspace::load(&c).await?;
+    let (_, w) = ws_doc.workspace(&workspace).ok_or_else(|| "workspace no longer exists".to_string())?;
+    let run_id = new_id("r");
+    let run_dir = std::path::Path::new(&w.folder).join(".hiero").join("runs").join(&run_id);
+    let reuse_focused = spec.stages[0].is_agent() && spec.stages[0].command.trim().is_empty();
+    let (tab, agent_pane, agent_terminal) = if reuse_focused {
+        let Some((tab, pane, addr)) = reuse_pane else {
+            return Err(format!(
+                "stage \"{}\" has no command — focus a live agent pane first, or set a command",
+                spec.stages[0].name
+            ));
+        };
+        (tab, Some(pane), Some(addr))
+    } else {
+        (String::new(), None, None)
+    };
+    let mut run = WorkflowRun {
+        id: run_id,
+        workspace: workspace.clone(),
+        tab,
+        task,
+        run_dir: run_dir.to_string_lossy().into_owned(),
+        stages: spec.stages,
+        stage: 0,
+        pane: None,
+        terminal: None,
+        agent_pane,
+        agent_terminal,
+        agent_command: None,
+        verify_pane: None,
+        start_turn: 0,
+        retries: 0,
+        attempt: 0,
+        last_error: String::new(),
+        status: RunStatus::Running,
+        driver,
+        note: String::new(),
+    };
+    launch_workflow_stage(&c, &ws_doc, &mut run, 0, !reuse_focused, &tx).await?;
+    workflow::update(&c, |doc| {
+        doc.runs.insert(workspace.clone(), run.clone());
+    })
+    .await
+}
+
+/// Launch stage `stage_idx` for an existing workflow run (next stage, approved gate, or retry).
+async fn workflow_advance(
+    c: Client,
+    driver: String,
+    workspace: String,
+    stage_idx: usize,
+    retry: bool,
+    failed_terminal: Option<String>,
+    tx: mpsc::UnboundedSender<Msg>,
+) -> Result<WorkflowDoc, String> {
+    let wf_doc = workflow::load(&c).await?;
+    let mut run = wf_doc.runs.get(&workspace).cloned().ok_or_else(|| "no workflow run found".to_string())?;
+    if retry {
+        run.retries = run.retries.saturating_add(1);
+        run.attempt = run.attempt.saturating_add(1);
+        if let Some(addr) = failed_terminal
+            && let Ok(read) = c.read(&addr, 40).await
+        {
+            let lines: Vec<&str> = read.text.lines().filter(|l| !l.trim().is_empty()).collect();
+            let start = lines.len().saturating_sub(25);
+            run.last_error = lines[start..].join("\n");
+        }
+    } else {
+        run.attempt = 0;
+    }
+    run.driver = driver;
+    run.status = RunStatus::Running;
+    run.note.clear();
+    let ws_doc = workspace::load(&c).await?;
+    launch_workflow_stage(&c, &ws_doc, &mut run, stage_idx, false, &tx).await?;
+    workflow::update(&c, |doc| {
+        doc.runs.insert(workspace.clone(), run.clone());
+    })
+    .await
+}
+
+/// Run one workflow stage: reuses the live agent pane via `terminal.send` when possible,
+/// and reuses a single pane slot for repeated shell verification retries.
+async fn launch_workflow_stage(
+    c: &Client,
+    ws_doc: &WsDoc,
+    run: &mut WorkflowRun,
+    stage_idx: usize,
+    force_new_tab: bool,
+    tx: &mpsc::UnboundedSender<Msg>,
+) -> Result<(), String> {
+    let (project, w) = ws_doc.workspace(&run.workspace).ok_or_else(|| "workspace no longer exists".to_string())?;
+    let stage = run.stages.get(stage_idx).ok_or_else(|| format!("missing stage {stage_idx}"))?.clone();
+    let stage_cmd = stage.command.trim();
+
+    // Reuse the existing live agent session when this is an agent stage with no command
+    // or the same command as the running agent (keeps full conversation context, no new boot).
+    if stage.is_agent()
+        && let Some(agent_addr) = run.agent_terminal.clone()
+        && (stage_cmd.is_empty() || run.agent_command.as_deref() == Some(stage_cmd))
+        && let Ok(term) = c.get(&agent_addr).await
+        && term.is_live()
+    {
+        let prompt_file = workflow::write_prompt_file(run, stage_idx, &w.folder)?;
+        let msg = format!("Read {prompt_file} and follow it.");
+        c.send_with(&agent_addr, &msg, false)
+            .await
+            .map_err(|e| format!("can't send stage {} to {agent_addr}: {e}", stage.name))?;
+        if let Some(pid) = &run.agent_pane
+            && ws_doc.pane(pid).is_some()
+        {
+            let mut ops = vec![WsOp::SetFocus { pane: pid.clone() }];
+            // Rename Hiero-spawned agent panes to reflect the current stage; leave user's own pane title alone.
+            if run.agent_command.is_some() {
+                ops.push(WsOp::RenamePane { pane: pid.clone(), name: Some(format!("{}:{}", stage_idx + 1, stage.name)) });
+            }
+            if let Ok(doc) = workspace::update(c, &ops).await {
+                let _ = tx.send(Msg::Doc(Ok(doc)));
+            }
+        }
+        run.stage = stage_idx;
+        run.pane = run.agent_pane.clone();
+        run.terminal = Some(agent_addr);
+        run.start_turn = term.turn;
+        return Ok(());
+    }
+
+    let raw_cmd = if !stage_cmd.is_empty() {
+        stage_cmd.to_string()
+    } else if stage.is_agent()
+        && let Some(prev_cmd) = run.agent_command.clone()
+    {
+        prev_cmd
+    } else {
+        return Err(format!(
+            "stage \"{}\" has no live agent pane to reuse — focus a live agent pane or set a command",
+            stage.name
+        ));
+    };
+
+    let (cmd, prompt_file) = workflow::prepare_stage_command(run, stage_idx, &w.folder, Some(&raw_cmd))?;
+    let existing_tab = (!force_new_tab).then(|| w.tabs.iter().find(|t| t.id == run.tab)).flatten();
+    let reuse_slot = existing_tab.and_then(|tab| {
+        let candidate = if stage.is_agent() { run.agent_pane.as_deref() } else { run.verify_pane.as_deref() };
+        candidate.filter(|pid| tab.layout.find(pid).is_some()).map(str::to_string)
+    });
+    let pane_id = reuse_slot.clone().unwrap_or_else(|| new_id("n"));
+
+    let mut params = hc_client::RunParams::new().cwd(w.folder.clone()).line(cmd.clone());
+    params.labels.insert(LABEL_WS.into(), w.id.clone());
+    params.labels.insert(LABEL_PANE.into(), pane_id.clone());
+    params.labels.insert(LABEL_PROJECT.into(), project.name.clone());
+    params.env.extend(project.env.clone());
+    params.env.insert(ENV_PANE.into(), pane_id.clone());
+    params.env.insert(ENV_WS.into(), w.id.clone());
+
+    let term = c.run(&params).await.map_err(|e| format!("can't start stage {}: {e}", stage.name))?;
+    // If an agent command didn't reference {prompt_file}, deliver the prompt via terminal.send.
+    if stage.is_agent() && !raw_cmd.contains("{prompt_file}") && !prompt_file.is_empty() {
+        let _ = c.send_with(&term.address, &format!("Read {prompt_file} and follow it."), false).await;
+    }
+
+    let mut ops = Vec::new();
+    let tab_id = if let Some(tab) = existing_tab {
+        if reuse_slot.is_none() {
+            let anchor = run
+                .pane
+                .as_deref()
+                .filter(|pid| tab.layout.find(pid).is_some())
+                .unwrap_or(&tab.focus)
+                .to_string();
+            ops.push(WsOp::SplitPane { pane: anchor, dir: Dir::Horizontal, new_id: pane_id.clone() });
+        } else {
+            ops.push(WsOp::SetFocus { pane: pane_id.clone() });
+        }
+        tab.id.clone()
+    } else {
+        let id = new_id("t");
+        let name = if !w.tabs.iter().any(|t| t.name == "flow") {
+            "flow".to_string()
+        } else {
+            (2..).map(|i| format!("flow {i}")).find(|n| !w.tabs.iter().any(|t| t.name == *n)).unwrap()
+        };
+        ops.push(WsOp::AddTab { workspace: w.id.clone(), id: id.clone(), name, pane_id: pane_id.clone() });
+        id
+    };
+    ops.push(WsOp::RenamePane { pane: pane_id.clone(), name: Some(format!("{}:{}", stage_idx + 1, stage.name)) });
+    ops.push(WsOp::SetCommand { pane: pane_id.clone(), command: Some(cmd) });
+    ops.push(WsOp::SetTerminal { pane: pane_id.clone(), terminal: Some(term.address.clone()) });
+
+    match workspace::update(c, &ops).await {
+        Ok(doc) => {
+            let _ = tx.send(Msg::Doc(Ok(doc)));
+        }
+        Err(e) => {
+            kill_and_remove(c, &term.address).await;
+            return Err(e);
+        }
+    }
+
+    run.tab = tab_id;
+    run.stage = stage_idx;
+    run.pane = Some(pane_id.clone());
+    run.terminal = Some(term.address.clone());
+    run.start_turn = term.turn;
+    if stage.is_agent() {
+        run.agent_pane = Some(pane_id);
+        run.agent_terminal = Some(term.address);
+        run.agent_command = Some(raw_cmd);
+    } else {
+        run.verify_pane = Some(pane_id);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -148,6 +148,9 @@ pub struct Workspace {
     /// Present when Hiero created a git worktree for this workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<Worktree>,
+    /// Custom per-workspace agent workflow (`None` uses the built-in plan -> code -> verify).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<crate::workflow::WorkflowSpec>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }

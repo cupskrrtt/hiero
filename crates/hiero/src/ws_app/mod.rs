@@ -132,6 +132,27 @@ pub enum Action {
     SendKeys { addr: String, keys: Vec<String> },
     /// Interrupt an agent terminal via `terminal.interrupt`.
     Interrupt { addr: String },
+    /// Load `hiero-workflows` from herdr-core.
+    LoadWorkflows,
+    /// Start a new workflow run for `workspace` (optionally reusing the focused pane's terminal).
+    WorkflowStart {
+        workspace: String,
+        task: String,
+        spec: crate::workflow::WorkflowSpec,
+        /// `(tab_id, pane_id, terminal_addr)` of the workspace's currently focused live pane, if any.
+        reuse_pane: Option<(String, String, String)>,
+    },
+    /// Launch a workflow stage (initial, next, approved, or retried).
+    WorkflowAdvance { workspace: String, stage: usize, retry: bool, failed_terminal: Option<String> },
+    /// Update workflow run status (paused for approval, done, or failed).
+    WorkflowSetStatus {
+        workspace: String,
+        status: crate::workflow::RunStatus,
+        note: String,
+        next_stage: Option<usize>,
+    },
+    /// Stop an active workflow run and end its current terminal.
+    WorkflowStop { workspace: String, terminal: Option<String> },
 }
 
 /// What a pane's terminal needs.
@@ -257,6 +278,10 @@ pub enum FormKind {
     NewSplit { pane: String, dir: Dir },
     /// The environment variables of a project, one `KEY=VALUE` per line.
     Env { project: String },
+    /// Edit or add one stage of a workspace's workflow.
+    WorkflowStage { workspace: String, index: Option<usize> },
+    /// Ask for a task description before starting a workspace's workflow.
+    WorkflowTask { workspace: String },
 }
 
 /// What a yes/no question is about.
@@ -295,6 +320,8 @@ pub enum Dialog {
     Theme { index: usize, previous: Option<String> },
     /// Global Agent Cockpit Inbox with live preview & quick-reply.
     Inbox(InboxState),
+    /// Per-workspace customizable workflow editor and runner (`ctrl+b f`).
+    Workflow(WorkflowModal),
 }
 
 /// What a key press means for the program in the pane.
@@ -461,6 +488,12 @@ pub struct WsApp {
     pub mute_active: bool,
     /// Cached git branch & dirty state, keyed by workspace folder path.
     pub git_info: HashMap<String, crate::git::GitInfo>,
+    /// Active/latest workflow runs per workspace (`hiero-workflows` doc).
+    pub workflows: crate::workflow::WorkflowDoc,
+    /// Unique per-window driver id so two Hiero windows don't double-start a workflow stage.
+    pub driver_id: String,
+    /// Workspaces with a workflow action currently in flight.
+    workflow_busy: HashSet<String>,
 }
 
 impl WsApp {
@@ -512,6 +545,9 @@ impl WsApp {
             theme_override: None,
             mute_active: false,
             git_info: HashMap::new(),
+            workflows: crate::workflow::WorkflowDoc::default(),
+            driver_id: format!("d{}-{}", std::process::id(), new_id("w")),
+            workflow_busy: HashSet::new(),
         }
     }
 
@@ -751,22 +787,24 @@ impl WsApp {
                 } else {
                     self.sync();
                 }
-                Vec::new()
+                self.tick_workflows()
             }
             WatchMsg::Disconnected { error } => {
                 self.client_up = false;
                 // A restarted core may number its documents from scratch.
                 self.doc.version = 0;
+                self.workflows.version = 0;
                 self.set.apply_watch(msg);
                 self.disconnected = Some(error.clone());
                 Vec::new()
             }
             WatchMsg::Event(e) => {
-                if let EventData::Doc { name, version } = &e.data
-                    && name == workspace::DOC_NAME
-                    && *version > self.doc.version
-                {
-                    self.actions.push(Action::LoadDoc);
+                if let EventData::Doc { name, version } = &e.data {
+                    if name == workspace::DOC_NAME && *version > self.doc.version {
+                        self.actions.push(Action::LoadDoc);
+                    } else if name == crate::workflow::DOC_NAME && *version > self.workflows.version {
+                        self.actions.push(Action::LoadWorkflows);
+                    }
                 }
                 self.set.apply(e);
                 // Only these can change a status or which terminals exist; the
@@ -779,7 +817,9 @@ impl WsApp {
                 if relevant {
                     // The loop no longer syncs every pass: a terminal that appeared or ended can change what a pane needs.
                     self.sync();
-                    self.status_alerts()
+                    let mut alerts = self.status_alerts();
+                    alerts.extend(self.tick_workflows());
+                    alerts
                 } else {
                     Vec::new()
                 }
@@ -955,6 +995,8 @@ pub use inbox::{InboxEntry, InboxState};
 mod input;
 mod mouse;
 mod panes;
+mod workflow;
+pub use workflow::WorkflowModal;
 
 #[cfg(test)]
 mod tests;
